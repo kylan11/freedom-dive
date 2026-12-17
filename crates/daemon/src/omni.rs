@@ -1,7 +1,12 @@
-use crate::{config::Config, events::ts_ms};
+use crate::{
+    config::Config,
+    events::{ts_ms, write_line},
+    types::{DisplayInfo, display_slots},
+};
 use serde_json::{Value, json};
 use std::{
-    io::{self, BufRead, BufReader, Write},
+    collections::VecDeque,
+    io::{self, BufRead, BufReader},
     os::{fd::AsRawFd, unix::process::CommandExt},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
@@ -11,6 +16,45 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+pub(crate) struct Request {
+    pub text: String,
+    pub typed: bool,
+    pub focus: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct Requests {
+    typed: VecDeque<Request>,
+    heard: Option<String>,
+}
+
+impl Requests {
+    pub fn submit(&mut self, text: &str, focus: Option<String>) {
+        self.typed.push_back(Request {
+            text: text.into(),
+            typed: true,
+            focus,
+        });
+    }
+
+    pub fn heard(&mut self, text: &str) {
+        self.heard = Some(text.into());
+    }
+
+    pub fn take(&mut self, action: &Value, focus: Option<String>) -> Option<Request> {
+        // Omni emits a transcript even for typed turns. Only audio may use that reconstruction.
+        let heard = self.heard.take();
+        if action["source"] == "text" || (action["source"].is_null() && !self.typed.is_empty()) {
+            return self.typed.pop_front();
+        }
+        heard.map(|text| Request {
+            text,
+            typed: false,
+            focus,
+        })
+    }
+}
 
 pub fn follow_parent(parent: libc::pid_t) -> io::Result<()> {
     // A parent can exit between fork and prctl.
@@ -73,11 +117,13 @@ pub struct OmniEngine {
 impl OmniEngine {
     pub fn start(
         config: &Config,
+        displays: &[DisplayInfo],
         stop: Arc<AtomicBool>,
         receive: impl Fn(Value) + Send + 'static,
     ) -> Result<Self, String> {
         let mut child = spawn(
             Command::new(&config.omni_bin)
+                .arg(format!("--displays={}", display_slots(displays)?))
                 .env("FREEDOM_DIVE_OMNI_MODEL", &config.omni_model)
                 .env("FREEDOM_DIVE_OMNI_MMPROJ", &config.omni_mmproj)
                 .stdin(Stdio::piped())
@@ -118,33 +164,7 @@ impl Engine for OmniEngine {
         if message["op"] != "close" {
             message["ts_ms"] = json!(ts_ms());
         }
-        let mut line = serde_json::to_vec(&message).map_err(|e| e.to_string())?;
-        line.push(b'\n');
-        let mut input = self.input.lock().unwrap();
-        let mut bytes = line.as_slice();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !bytes.is_empty() {
-            match input.write(bytes) {
-                Ok(0) => return Err("Omni pipe closed".into()),
-                Ok(n) => bytes = &bytes[n..],
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                    if self.stop.load(Ordering::Acquire) || Instant::now() >= deadline {
-                        return Err("Omni pipe stalled".into());
-                    }
-                    let mut fd = libc::pollfd {
-                        fd: input.as_raw_fd(),
-                        events: libc::POLLOUT,
-                        revents: 0,
-                    };
-                    unsafe {
-                        libc::poll(&mut fd, 1, 5);
-                    }
-                }
-                Err(e) => return Err(format!("Omni pipe: {e}")),
-            }
-        }
-        Ok(())
+        write_line(&mut *self.input.lock().unwrap(), &message, &self.stop).map_err(|e| format!("Omni pipe: {e}"))
     }
 }
 impl Drop for OmniEngine {

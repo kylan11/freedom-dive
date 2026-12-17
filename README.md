@@ -1,20 +1,119 @@
 <div align="center">
 
-# Freedom Dive
+<img src="assets/banner.png" alt="Freedom Dive — Local Full-Duplex Wayland Copilot" width="100%">
 
-**A local, full-duplex copilot for Linux desktops running Hyprland.**
+<br><br>
 
-[Get started](#get-started) / [Controls](#controls) / [Safety](#safety) / [Replay](#replay)
+[![License: MIT](https://img.shields.io/badge/License-MIT-68e4ca?style=flat-square)](LICENSE)
+[![Platform: Linux · Hyprland](https://img.shields.io/badge/Linux-Wayland%20%C2%B7%20Hyprland-89b4fa?style=flat-square)](#requirements)
+[![Stack: Rust + C++17](https://img.shields.io/badge/Stack-Rust%20%2B%20C%2B%2B17-f5a97f?style=flat-square)](#how-it-works)
+[![100% Local](https://img.shields.io/badge/Inference-100%25%20Local%20%C2%B7%20Zero%20Cloud-a6e3a1?style=flat-square)](#requirements)
+[![VRAM: 24 GB+](https://img.shields.io/badge/GPU-24%20GB%2B%20VRAM-c6a0f6?style=flat-square)](#requirements)
 
-<sub>Four Dimensions at 222.22 BPM. A little nod to xi's <i>FREEDOM DiVE</i>.</sub>
+**A 100% local, native audio-and-screen desktop copilot for Linux & Hyprland.**<br>
+No cloud APIs. No separate Whisper/STT stage. No Python runtime. No WebSocket bridge.
+
+[Quick start](#quick-start) · [Paste to your AI agent](#paste-this-to-your-ai-agent) · [Requirements](#requirements) · [Controls](#controls) · [Safety](#safety) · [Benchmarks](#measured-on-a-radeon-rx-7900-xtx) · [Replay](#replay)
+
+<sub><i>Four Dimensions at 222.22 BPM — a nod to xi's FREEDOM DiVE, built to stream your desktop at full speed.</i></sub>
 
 </div>
 
+---
+
 > “Pause the video up top. Scroll down in the browser on the left.”
 
-Freedom Dive listens while the desktop changes. It can pick a window, find a control, click, drag, scroll, type or answer in the panel. You can interrupt it while it works.
+Freedom Dive streams your live Wayland displays and PipeWire microphone straight into a local multimodal omni model (`Qwen3-Omni-30B-A3B-Instruct`) paired with a fast local GUI grounder (`GUI-Owl 1.5 2B`). It watches the desktop change in real time, picks windows, finds small unlabeled controls, clicks, drags, scrolls, types, or replies silently in a floating overlay pill — and you can interrupt it mid-action.
 
-Try **Preview** first. It shows the actions the model would take. **Drive** gives it a real Wayland pointer and keyboard.
+Start in **Preview** first to watch what the models plan without touching your pointer or keyboard. Switch to **Drive** when you want live Wayland input.
+
+## Requirements
+
+Read these up front so there are zero surprises:
+
+| Requirement | Details |
+| --- | --- |
+| **GPU VRAM** | **24 GB+ VRAM** (AMD ROCm, NVIDIA CUDA, or Vulkan). Both loaded models + projectors + KV cache use **~18.2 GiB** above your idle desktop (~21–22 GiB whole-card peak). On **32 GB+ GPUs**, pass `--q4` to the installer to use stock `Q4_K_M` directly with no requantization step. |
+| **OS & Compositor** | **Linux + Wayland + Hyprland** (`wlr-screencopy`, `virtual-pointer`, `virtual-keyboard`, Hyprland IPC). Works on Arch, Omarchy, Fedora, Debian/Ubuntu, etc. *(Sway/Niri are not wired yet, though the Rust backend trait keeps the compositor seam isolated.)* |
+| **Displays** | **1 or 2 unrotated monitors** — single display (`primary`), stacked (`upper` / `lower`), or side-by-side (`left` / `right`), including HiDPI and fractional scaling (`0.5×`–`4×`). |
+| **Audio** | **PipeWire** (`pw-record`) for live voice input. Text-only CLI works without a mic. |
+| **Inference Runtime** | **Vanilla [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp)** built with `libmtmd` + `llama-server` (ROCm, CUDA, or Vulkan). No Unsloth required — the installer can clone and build vanilla `llama.cpp` for you automatically. |
+| **Floating Pill UI** | Optional **Quickshell** (`qs`) + Qt 6. Uses `Material Symbols Rounded` if installed and falls back cleanly to built-in crisp vector icons when it is not. |
+| **Build Toolchain** | Rust `>= 1.90`, Cargo, CMake `>= 3.24`, C++17 compiler, `pkg-config`, `libturbojpeg`, `gio-2.0` (GLib), `curl`, `git`. |
+
+> **Why vanilla `llama.cpp` (`libmtmd`) instead of Ollama, LM Studio, or vLLM?**
+>
+> Freedom Dive's C++ engine (`freedom-dive-omni`) links directly against `libllama` and `libmtmd` to keep one persistent rolling audio+video KV cache, fork dual KV sequences (`llama_memory_seq_cp`), evict stale frames/audio in place, and score grammar-constrained action margins per chunk. Plain OpenAI-compatible HTTP servers do not expose those KV primitives. *(The `GUI-Owl 2B` grounder runs over standard local HTTP via `llama-server` over a private Unix socket.)*
+
+## Quick start
+
+### Option A — One-command installer
+
+Clone the repo and run the installer. It checks your GPU VRAM, Hyprland/PipeWire setup, and build dependencies, optionally clones and compiles vanilla `llama.cpp` for your GPU (ROCm/CUDA/Vulkan), downloads SHA-256-verified GGUF models, builds & installs binaries + desktop launcher + icons, and runs the CPU-only engine self-test:
+
+```sh
+git clone https://github.com/kylan11/freedom-dive.git
+cd freedom-dive
+
+# 1. Dry-run preflight check (zero writes or downloads)
+./scripts/install.sh --check
+
+# 2. Full install (builds vanilla llama.cpp if missing, downloads models, builds & installs)
+./scripts/install.sh --build-llama
+
+# 3. Try Preview first (zero desktop input):
+freedom-dive --panel --mic
+
+# 4. Go live in Drive mode (or open "Freedom Dive" from your app launcher):
+freedom-dive --panel --drive --mic
+```
+
+Useful installer flags:
+- `./scripts/install.sh --q4` — use stock `Qwen3-Omni-30B-A3B-Instruct-Q4_K_M.gguf` directly (best for **32 GB+ VRAM** GPUs; skips `IQ3_M` requantization).
+- `./scripts/install.sh --llama-root /path/to/llama.cpp` — point to an existing `llama.cpp` source + build tree.
+- `./scripts/install.sh --gpu rocm|cuda|vulkan` — override automatic GPU backend detection when building `llama.cpp`.
+- `./scripts/install.sh --skip-models` — build and install binaries/panel/icons without downloading models.
+
+> **24 GB VRAM model note:** On 24 GB cards, the installer downloads pinned stock `IQ4_XS` + `imatrix` weights from Hugging Face, runs `llama-quantize --allow-requantize --imatrix` to produce `Qwen3-Omni-30B-A3B-Instruct-IQ3_M.gguf` (~13.2 GB) so both models + desktop fit comfortably under 22 GiB peak VRAM, and deletes the temporary `IQ4_XS` file automatically. Expect ~32 GB of temporary free disk space during install (~16 GB final).
+
+### Option B — Paste this to your AI agent
+
+Using Claude Code, Codex, OpenCode, Cursor, or Antigravity? Paste this directly into your agent:
+
+````text
+Install and verify Freedom Dive (https://github.com/kylan11/freedom-dive) on this Linux Hyprland machine:
+1. Clone https://github.com/kylan11/freedom-dive into ~/freedom-dive (or reuse an existing clone) and run `./scripts/install.sh --check`.
+2. Verify this machine has a 24 GB+ VRAM GPU and Hyprland. If any required system packages (Rust >= 1.90, CMake >= 3.24, C++17, pkg-config, libturbojpeg, glib2/gio-2.0, pipewire/pw-record, curl, git, optional quickshell) are missing, install them using the distro package manager shown by `--check` (ask before sudo if needed).
+3. Run `./scripts/install.sh --build-llama` (add `--q4` if the GPU has >= 32 GB VRAM, or `--llama-root <dir>` if a llama.cpp checkout with libmtmd already exists).
+4. Run `make test lint` in the repo to verify the Rust suite, QML panel/icon tests, and `freedom-dive-omni --self-test`.
+5. Make sure `~/.local/bin` is on PATH, then stop and tell me how to launch Preview (`freedom-dive --panel --mic`) and Drive (`freedom-dive --panel --drive --mic`). Do NOT enable Drive input unattended.
+````
+
+<details>
+<summary>Manual build & uninstall commands</summary>
+
+If you already have `llama.cpp` (default search order: `$LLAMA_ROOT`, `~/.local/share/freedom-dive/llama.cpp`, `~/.unsloth/llama.cpp`) and your models in `~/.local/share/freedom-dive/models/`:
+
+```sh
+make build
+make test lint
+make install
+```
+
+Build artifacts stay in `~/.cache/freedom-dive/`. Installation uses `~/.local` by default (`PREFIX=~/.local`). Run `make uninstall` to remove binaries, panel files, desktop entry, and icons (leaving downloaded models untouched).
+
+Expected model layout under `~/.local/share/freedom-dive/models/`:
+
+```text
+qwen3-omni/
+    Qwen3-Omni-30B-A3B-Instruct-IQ3_M.gguf   # or Q4_K_M.gguf on 32 GB+ GPUs
+    mmproj-Qwen3-Omni-30B-A3B-Instruct-Q8_0.gguf
+gui-owl-2b/
+    GUI-Owl-1.5-2B-Instruct.Q4_K_M.gguf
+    GUI-Owl-1.5-2B-Instruct.mmproj-Q8_0.gguf
+```
+
+</details>
 
 ## How it works
 
@@ -22,103 +121,75 @@ Try **Preview** first. It shows the actions the model would take. **Drive** give
    Quickshell              Rust                         C++ inference
                                                   ┌─────────────────────┐
                       ┌─────────────────┐  NDJSON │ freedom-dive-omni   │
-┌───────────────┐     │                 │◄───────►│ Qwen3-Omni          │
+┌───────────────┐     │                 │◄───────►│ Qwen3-Omni (libmtmd)│
 │ Panel or CLI  │◄───►│  freedom-dive   │         └─────────────────────┘
 └───────────────┘     │                 │         ┌─────────────────────┐
                       │  State + safety │◄───────►│ llama-server        │
-                      └────────┬────────┘  Unix   │ GUI-Owl 2B          │
+                      └────────┬────────┘  Unix   │ GUI-Owl 1.5 2B      │
                                │           socket └─────────────────────┘
                      Hyprland + PipeWire
 ```
 
-Qwen3-Omni takes audio and pixels directly. You can ask about a changing screen without waiting for a separate speech recognizer or OCR pass. Rust sends the visible window list whenever it changes. A shortcut aimed at the video player can go straight to its window, even while the video is playing.
-
-For visual targets, GUI-Owl looks at the requested display or a crop of the named window. On a wide view it gets a second, closer look. Both models share the same source pixels in the daemon. The daemon compares raw pixels and only encodes a new JPEG when the display changes.
-
-Freefall spans more than 100,000 lines of code and tests across several platforms. Freedom Dive takes just the Hyprland backend, local models, command parser and safety rules. There is no Python runtime, WebSocket bridge, cloud API or network listener. The optional microphone runs through `pw-record`. The two inference programs run as separate children of the daemon.
-
-## Get started
-
-Use a Hyprland session with one or two unrotated displays at scale 1. The combined desktop must fit within 16 megapixels. Outputs above or to the left of the origin work.
-
-You need a GPU build of [llama.cpp](https://github.com/ggml-org/llama.cpp) with multimodal audio and image support. Keep the sources and shared libraries together, since the engine uses internal headers. The default tree is `~/.unsloth/llama.cpp` with the server and libraries under `build/bin`. Pass `LLAMA_ROOT=/path/to/llama.cpp` to make for another build.
-
-| Component | Requirements |
-| --- | --- |
-| Daemon | Rust 1.90 or newer, Cargo, pkg-config, GIO, libturbojpeg |
-| Engine | CMake 3.24 or newer, C++17, llama.cpp with mtmd and llama-common |
-| Desktop | Hyprland, wlr-screencopy, virtual pointer and keyboard, PipeWire tools for voice |
-| Panel | Quickshell (`qs`), Qt 6, Material Symbols Rounded |
-| Checks | Clippy, rustfmt, qml6, qmllint |
-
-Place the following files under `~/.local/share/freedom-dive/models/`. The installer leaves model files alone.
-
-```text
-qwen3-omni/
-    Qwen3-Omni-30B-A3B-Instruct-IQ3_M.gguf
-    mmproj-Qwen3-Omni-30B-A3B-Instruct-Q8_0.gguf
-gui-owl-2b/
-    GUI-Owl-1.5-2B-Instruct.Q4_K_M.gguf
-    GUI-Owl-1.5-2B-Instruct.mmproj-Q8_0.gguf
-```
-
-```sh
-make build
-make test lint
-make install
-freedom-dive --panel --mic
-```
-
-The build goes to `~/.cache/freedom-dive/`. Installation uses `~/.local` by default. Put its `bin` directory on your session's PATH. Run `make uninstall` to remove the binaries, launcher and panel.
-
-**The desktop launcher starts Drive with the mic on.** Right-click it for *Freedom Dive (Preview Only)*. Starting from a terminal defaults to Preview with the mic off.
+- **Direct native multimodal perception:** `Qwen3-Omni` ingests raw PipeWire audio samples and change-filtered display JPEGs directly into one persistent bounded KV context with dual-sequence KV forking — no separate Whisper/STT stage, no OCR scraping, and no regex command router.
+- **Pixel-diff frame gating & live compositor state:** Rust captures Wayland frames via `wlr-screencopy`, diffs raw pixels in memory, and encodes a new JPEG only when a display actually changes. Hyprland window geometry and focus state update live whenever windows move or switch.
+- **Two-pass visual grounding:** Named window shortcuts go directly to the target window; arbitrary visual targets (small buttons, icons, sliders, canvas points) are grounded by `GUI-Owl 1.5 2B` over a private Unix socket, with automatic crop-zoom on wide views and fractional-scale coordinate conversion.
+- **Lean standalone footprint:** Ported selectively from the verified Linux/Hyprland core — zero Python runtime, zero Electron shell, zero WebSocket server, zero cloud keys, and zero listening TCP ports. Both inference processes run as direct children of the daemon with parent-death cleanup (`PR_SET_PDEATHSIG`). Replies appear silently on screen.
 
 ## Controls
 
-Click the panel to type, use the microphone button to mute and the stop button to interrupt. Approve or deny a close in the panel. The CLI accepts the same requests, one per line.
+**The desktop launcher starts Drive with the mic on.** Right-click it for *Freedom Dive (Preview Only)*. Launching from a terminal defaults to Preview with the mic off.
+
+Click the pill to type, click the microphone button to mute/unmute, and click Stop to interrupt immediately. Close confirmations appear right inside the pill. The CLI accepts the exact same commands on stdin:
 
 ```sh
-freedom-dive --cli --json                # Preview with timing events
-freedom-dive --panel --drive --mic       # Live input
-freedom-dive --cli --mic-source "$NODE"  # Specific PipeWire source
+freedom-dive --cli --json                # Preview with monotonic timing telemetry
+freedom-dive --panel --mic               # Floating pill in safe Preview mode
+freedom-dive --panel --drive --mic       # Floating pill with live Wayland input
+freedom-dive --cli --mic-source "$NODE"  # Pin a specific PipeWire source node
 ```
 
 | Input | Effect |
 | --- | --- |
-| Plain text | Send a request to Omni |
-| `/mic on`, `/mic off` | Switch capture and discard buffered audio |
-| `/stop` | Cancel pending work, release held input and clear any prompt |
-| `/approve ID`, `/deny ID` | Answer the current confirmation using its `confirm_id` |
-| `/quit` | End the session and stop child processes |
+| Plain text | Send a request directly to Omni |
+| `/mic on`, `/mic off` | Toggle microphone capture and discard buffered audio |
+| `/stop` | Cancel pending work, release held buttons/keys, and clear prompts |
+| `/approve ID`, `/deny ID` | Answer the active confirmation using its `confirm_id` |
+| `/quit` | Shut down cleanly and reap child processes |
 
-The CLI emits NDJSON. Add `--json` for monotonic timestamps and media, inference and dispatch events. Treat saved output as private. It can contain words you said, window titles and text you asked the agent to type.
+The CLI emits NDJSON. Add `--json` for monotonic timestamps across audio, screen frames, inference, grounding, and dispatch. Treat captured logs as private — they contain spoken transcripts, window titles, and typed text.
 
 ## Safety
 
-A bare keystroke needs exactly one focused, visible window. A display-qualified shortcut can activate a unique target on that display. For “type in the browser”, the click has to land in exactly one visible window and match the named target. The daemon checks live focus again before typing. A page titled “kitty” cannot stand in for the terminal.
+- **Strict focus & target guards:** Bare typing or hotkeys require a single visible, focused window. Cross-window focus only happens when you name an app, window, or display — `"type in the browser on the right"` refuses to type into a browser on the left, and a browser tab titled `"Terminal"` cannot impersonate Kitty.
+- **Pre-dispatch window revalidation:** Before clicking, dragging (both start and end points), scrolling, or typing, the daemon re-verifies the window handle and bounds under the target coordinate so a window swap during grounding aborts safely instead of clicking the wrong app.
+- **Input gate & mandatory close confirmation:** The text/hotkey gate blocks risky patterns and self-launching nested Drive sessions. Targeted window closes require explicit confirmation within 60 seconds and ask Hyprland to close gracefully (unsaved-changes dialogs are preserved).
+- **Physical takeover & corner kill-switch:** Moving your real mouse immediately takes over and releases any held drag. Moving the cursor to the upper-left corner of either display ends Drive immediately. **Use the Stop button or `/stop` whenever an interruption matters** — spoken `"stop"` can still be misheard in noisy rooms, and a visual click can miss an unlabeled field. Do not run Drive unattended around destructive or sensitive screens.
 
-The gate checks text and key combinations before input. It blocks commands that directly start another Drive session. A targeted close requires confirmation within 60 seconds. The daemon checks the handle again and asks Hyprland to close the window gracefully. A save dialog can keep it open.
+## Measured on a Radeon RX 7900 XTX
 
-Move the pointer to take over a drag. The upper-left corner of either display ends Drive. **Use the stop button or `/stop` when an interruption matters.** A spoken “stop” can be misheard, and a precise click can still land on the wrong control. Avoid running Drive unattended or around sensitive fields.
+Both models ran concurrently on a 24 GB RX 7900 XTX (`ROCm`, warm OS page cache, `Qwen3-Omni-30B-A3B-Instruct IQ3_M` + `GUI-Owl 1.5 2B Q4_K_M`) across independent adversarial Preview and replay audits (`1920×1080` stacked above `3440×1440`, plus single-monitor, side-by-side, and `1.5×` HiDPI replay layouts):
 
-## What fits on a Radeon RX 7900 XTX
-
-These are measurements from [Freefall Live at b48a0d4](https://github.com/kylan11/freefall/commit/b48a0d4e284ddf8a8f2c2dda9ca091cc35109cf6), the source of the inference engine. The run used two active displays and a 24 GB card. Freedom Dive's Rust daemon still needs a matching live benchmark.
-
-| Reference run | Observed |
+| Measurement | Freedom Dive |
 | --- | ---: |
-| Cold start | 2.3 s |
-| Peak VRAM across the entire card | 20.89 GiB |
-| Idle desktop after shutdown | ~2.86 GiB |
-| English and Italian replies with a moving desktop | 4 of 4 in 1.30 to 1.92 s |
-| Screen-change ordering replay | 9 of 9 |
-| Panel termination to all children gone | 0.28 s |
+| Warm-cache startup to ready (both models loaded) | `2.21–2.44 s` |
+| Whole-card VRAM before launch / peak / after exit | `3.31 / 21.85 / 3.20 GiB` |
+| Peak VRAM delta over live desktop | `~18.2 GiB` |
+| English & Italian hearing checks | `8/8` (`0.81–1.18 s` median `0.97 s` after clip end) |
+| Spoken desktop commands (scroll + hotkeys) | `6/6` |
+| Genuine human idle stops (no unintended action) | `10/10` |
+| Window-swap, drag & scroll race refusals | `16/16` |
+| Unfocused bare typing & hotkey refusals | `15/15` |
+| Missing-side & title-impostor refusals | `14/14` |
+| Screen-change causal ordering & title-only replays | `9/9` ordering · `6/6` title-only |
+| Single-monitor & `1.5×` HiDPI tab grounding | `2/2` primary · `2/2` HiDPI |
+| Microphone toggle acknowledgement | `0.2–0.3 ms` |
+| Clean `/quit` / abrupt parent death (`0` orphans) | `0.23 s` / `0.12 s` |
 
-One quiet Italian “stop” in ten trials was heard as “top” and triggered a click on the upper screen. Background speech can prompt a reply. On dense toolbars the locator has confused the address bar with the Home button.
+Preview mode lets you verify what both models plan on your own displays and microphone before ever enabling Drive. Note that pixel-only grounding can still miss unlabeled or dense controls on unfamiliar pages; test Drive on non-destructive windows first.
 
 ## Replay
 
-The [replay harness](crates/daemon/examples/replay_harness.rs) runs both real models with a simulated desktop. It never connects to Wayland or the microphone. It needs the same model files and GPU as a live session.
+The [replay harness](crates/daemon/examples/replay_harness.rs) drives both real local models against a simulated desktop with zero Wayland or microphone side effects:
 
 ```sh
 export CARGO_TARGET_DIR="$HOME/.cache/freedom-dive/cargo"
@@ -126,40 +197,35 @@ cargo build --release --workspace --examples
 "$CARGO_TARGET_DIR/release/examples/replay_harness"
 ```
 
-Wait for `live`, keep stdin open and send one JSON object per line. The default composite places the upper display at (760, 0) and the lower at (0, 1080). Supply a different layout with `--displays` and the JSON display array from a live event.
+Wait for `live`, keep stdin open, and stream one JSON command per line (`windows`, `frame_jpeg`, `text`, `audio_pcm`, `simulate_focus_fail`, `approve`, `deny`, `stop`, `quit`). Use `--displays` with a JSON display array to test single-monitor, side-by-side, stacked, or HiDPI-scaled layouts:
 
 ```jsonl
 {"op":"windows","windows":[{"app":"kitty","display":2,"handle":"0xff0102","bounds":[0,1080,3440,1440],"focused":true}]}
 {"op":"frame_jpeg","display":"lower","path":"lower.jpg"}
 {"op":"text","text":"Which app is focused?"}
 {"op":"audio_pcm","path":"speech.s16le","rate":24000}
-{"op":"simulate_focus_fail","enabled":true}
 {"op":"stop"}
 ```
 
-Omit `display` for a composite JPEG. Inline media uses `jpeg_b64` or `pcm_b64`. Send mono PCM16LE at 16 or 24 kHz. Pace audio at the capture rate when measuring interruptions. The harness records simulated input as `drive` and focus checks as `keyboard_target`. Send `{"op":"approve","id":"omni-1"}` or change the operation to `deny`. Copy the actual ID from `request.confirm_id`. End the session with `{"op":"quit"}`.
-
-For CPU-only checks, `make test` exercises the coordinator with fake engines and tests the panel offscreen. The engine self-test reads the Omni GGUF header without loading weights.
+For fast CPU-only CI checks, `make test lint` runs the full Rust test suite (with simulated models), offscreen QML panel + vector icon checks, `freedom-dive-omni --self-test` across all three monitor layouts, `cargo fmt`, `clippy -D warnings`, and `qmllint`.
 
 <details>
-<summary>Path and pacing overrides</summary>
+<summary>Environment variable overrides</summary>
 
 | Environment variable | Override |
 | --- | --- |
-| `FREEDOM_DIVE_OMNI_MODEL`, `FREEDOM_DIVE_OMNI_MMPROJ` | Omni model and projector |
-| `FREEDOM_DIVE_GROUNDER_MODEL`, `FREEDOM_DIVE_GROUNDER_MMPROJ` | GUI-Owl model and projector |
-| `FREEDOM_DIVE_LLAMA_SERVER` | Server executable, otherwise the default llama.cpp build or PATH |
-| `FREEDOM_DIVE_OMNI_BIN` | Engine executable, otherwise next to the daemon, in the local bin directory or the build cache |
-| `FREEDOM_DIVE_PANEL_DIR` | Directory containing shell.qml |
-| `FREEDOM_DIVE_FRAME_GAP_S` | Minimum gap between ordinary updates per display, default 0.35 s |
-| `FREEDOM_DIVE_OMNI_CHUNK_MS` | Audio chunk duration, default 350 ms |
+| `FREEDOM_DIVE_OMNI_MODEL`, `FREEDOM_DIVE_OMNI_MMPROJ` | Omni model (`IQ3_M` or `Q4_K_M`) and multimodal projector |
+| `FREEDOM_DIVE_GROUNDER_MODEL`, `FREEDOM_DIVE_GROUNDER_MMPROJ` | GUI-Owl 1.5 2B model and multimodal projector |
+| `FREEDOM_DIVE_LLAMA_SERVER` | `llama-server` executable (otherwise `$LLAMA_ROOT/build/bin`, `PATH`, or legacy fallback) |
+| `FREEDOM_DIVE_OMNI_BIN` | `freedom-dive-omni` executable |
+| `FREEDOM_DIVE_PANEL_DIR` | Directory containing `shell.qml` |
+| `FREEDOM_DIVE_FRAME_GAP_S` | Minimum interval between ordinary display updates (default `0.35 s`) |
+| `FREEDOM_DIVE_OMNI_CHUNK_MS` | Audio chunk duration in milliseconds (default `350 ms`) |
 
-The daemon also accepts the corresponding `FREEFALL_` model and server variables. If a model file is missing it checks the same relative path under `~/.cache/freefall-phase2-models/`.
+The daemon also honors equivalent `FREEFALL_` environment variables and checks `~/.cache/freefall-phase2-models/` as a fallback if models are not yet in `~/.local/share/freedom-dive/models/`.
 
 </details>
 
 ## License
 
 [MIT](LICENSE). Copyright 2026 Francesco Lauritano. Includes code from Freefall, copyright 2026 Freefall contributors, under the MIT license.
-
-

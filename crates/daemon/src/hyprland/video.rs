@@ -29,6 +29,7 @@ struct Buffer {
     object: wl_buffer::WlBuffer,
     data: Mmap,
     format: wl_shm::Format,
+    size: [usize; 2],
     stride: usize,
 }
 
@@ -102,22 +103,25 @@ impl Stream {
         height: u32,
         stride: u32,
     ) -> Result<(), String> {
-        let out = &self.layout.outputs[id];
-        if width != out.width as u32 || height != out.height as u32 || stride < 4 * width || stride > 4 * width + 4096 {
-            return Err("display geometry changed, restart Freedom Dive".into());
+        let pixels = [width as usize, height as usize];
+        if !self.layout.outputs[id].display(id).matches_pixels(pixels) {
+            return Err("screencopy size does not match scaled display or exceeds 17 MP".into());
+        }
+        if stride < 4 * width || stride > 4 * width + 4096 {
+            return Err("invalid screencopy stride".into());
         }
         let head = &mut self.heads[id];
         if head
             .buffer
             .as_ref()
-            .is_some_and(|b| b.format == format && b.stride == stride as usize)
+            .is_some_and(|b| b.format == format && b.size == pixels && b.stride == stride as usize)
         {
             return Ok(());
         }
         if let Some(old) = head.buffer.take() {
             old.object.destroy();
         }
-        let size = (stride * height) as i32;
+        let size = i32::try_from(u64::from(stride) * u64::from(height)).map_err(err)?;
         let f = tempfile::tempfile().map_err(err)?;
         f.set_len(size as u64).map_err(err)?;
         let pool = self.shm.create_pool(f.as_fd(), size, q, ());
@@ -129,6 +133,7 @@ impl Stream {
             object,
             data,
             format,
+            size: pixels,
             stride: stride as usize,
         });
         Ok(())
@@ -138,16 +143,11 @@ impl Stream {
         use wl_shm::Format::*;
         let head = &self.heads[id];
         let b = head.buffer.as_ref().ok_or("no buffer")?;
-        let out = &self.layout.outputs[id];
-        let width = out.width as usize;
-        let mut pixels = vec![0; width * out.height as usize * 3];
-        for row in 0..out.height as usize {
-            let at = (if head.inverted {
-                out.height as usize - 1 - row
-            } else {
-                row
-            }) * b.stride;
-            let src = &b.data[at..at + out.width as usize * 4];
+        let [width, height] = b.size;
+        let mut pixels = vec![0; width * height * 3];
+        for row in 0..height {
+            let at = (if head.inverted { height - 1 - row } else { row }) * b.stride;
+            let src = &b.data[at..at + width * 4];
             let dst = &mut pixels[3 * width * row..3 * width * (row + 1)];
             match b.format {
                 Xrgb8888 | Argb8888 | Xbgr8888 | Abgr8888 => {
@@ -175,9 +175,10 @@ impl Stream {
         self.seq += 1;
         let displays = self.layout.displays();
         let captured = ts_ms() - head.captured.unwrap().elapsed().as_secs_f64() * 1000.;
-        self.frames[id] = Some(RawDisplayFrame::new(
+        self.frames[id] = Some(RawDisplayFrame::from_rgb(
             &displays[id],
             &displays,
+            b.size,
             pixels,
             self.seq,
             captured,
@@ -369,6 +370,24 @@ mod tests {
         assert_eq!(displays[0].slot(&displays), "upper");
         assert_eq!(displays[1].slot(&displays), "lower");
     }
+    #[test]
+    fn frames_keep_actual_buffer_size_and_logical_rect() {
+        let mut displays = super::super::layout::dual_layout().displays();
+        displays.truncate(1);
+        let d = &mut displays[0];
+        d.scale = 1.5;
+        d.width_pt = 107;
+        d.height_pt = 60;
+        let build = |w, h| RawDisplayFrame::from_rgb(&displays[0], &displays, [w, h], vec![0; w * h * 3], 1, 0.);
+        let frame = build(160, 90).unwrap();
+        assert_eq!(frame.slot(), "primary");
+        assert_eq!((frame.width, frame.height), (160, 90));
+        assert_eq!(frame.rect, [0, 0, 107, 60]);
+        assert!(build(161, 90).is_ok());
+        assert!(build(162, 90).is_err());
+        assert!(build(107, 60).is_err());
+    }
+
     #[test]
     fn presentation_rejects_foreign_clocks() {
         let now = Instant::now();

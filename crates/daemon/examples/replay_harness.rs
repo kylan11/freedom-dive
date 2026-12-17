@@ -59,19 +59,45 @@ fn data(v: &Value, key: &str) -> Result<Vec<u8>, String> {
 fn frame(c: &mut Coordinator<FakeDesktop>, v: &Value, seq: u64) -> Result<(), String> {
     let jpeg = data(v, "jpeg_b64")?;
     let header = turbojpeg::read_header(&jpeg).map_err(fail)?;
-    if header.width.saturating_mul(header.height) > 16_000_000 {
-        return Err("replay frame exceeds 16 MP".into());
-    }
-    let img = turbojpeg::decompress(&jpeg, turbojpeg::PixelFormat::RGB).map_err(fail)?;
     let displays = &c.desktop.displays;
     let hint = &v["display"];
     let composite = hint.is_null() || hint == "composite";
+    let size = [header.width, header.height];
     let at = ts_ms();
     let mut frames = vec![];
-    for d in displays {
-        let [x, y, w, h] = d.rect(displays);
-        let (x, y, w, h) = (x as usize, y as usize, w as usize, h as usize);
-        let rgb = if composite {
+    if !composite || displays.len() == 1 {
+        let d = if composite {
+            &displays[0]
+        } else {
+            let slot = matches!(hint.as_str(), Some("upper" | "lower" | "left" | "right" | "primary"));
+            displays
+                .iter()
+                .find(|d| {
+                    if slot {
+                        hint == d.slot(displays)
+                    } else {
+                        hint == d.id || hint == &d.name
+                    }
+                })
+                .ok_or("unknown display")?
+        };
+        if !d.matches_pixels(size) {
+            return Err("JPEG dimensions do not match scaled display".into());
+        }
+        let img = turbojpeg::decompress(&jpeg, turbojpeg::PixelFormat::RGB).map_err(fail)?;
+        frames.push(RawDisplayFrame::from_rgb(d, displays, size, img.pixels, seq, at)?);
+    } else {
+        if header.width.saturating_mul(header.height) > 2 * MAX_OUTPUT_PIXELS {
+            return Err("composite replay frame exceeds 34 MP".into());
+        }
+        if displays[0].scale != displays[1].scale {
+            return Err("use per-display JPEGs for mixed scales".into());
+        }
+        let img = turbojpeg::decompress(&jpeg, turbojpeg::PixelFormat::RGB).map_err(fail)?;
+        for d in displays {
+            let [x, y, ..] = d.rect(displays);
+            let [x, y] = [x, y].map(|n| (f64::from(n) * d.scale).round() as usize);
+            let [w, h] = d.pixel_size();
             if x + w > img.width || y + h > img.height {
                 return Err("composite JPEG does not cover the layout".into());
             }
@@ -80,25 +106,15 @@ fn frame(c: &mut Coordinator<FakeDesktop>, v: &Value, seq: u64) -> Result<(), St
                 let begin = row * img.pitch + 3 * x;
                 rgb.extend_from_slice(&img.pixels[begin..begin + 3 * w]);
             }
-            rgb
-        } else if hint == d.slot(displays) || hint == d.id || hint == &d.name {
-            if w != img.width || h != img.height {
-                return Err("JPEG dimensions do not match display".into());
-            }
-            img.pixels.clone()
-        } else {
-            continue;
-        };
-        frames.push(RawDisplayFrame::new(d, displays, rgb, seq, at)?);
-    }
-    if frames.is_empty() {
-        return Err("unknown display".into());
+            frames.push(RawDisplayFrame::new(d, displays, rgb, seq, at)?);
+        }
     }
     c.desktop.frames = frames;
     Ok(())
 }
 fn run() -> Result<(), String> {
-    let events = Events::stdout(true);
+    let interrupts = runtime::signals()?;
+    let events = Events::stdout(true, interrupts.stop.clone())?;
     let mut desktop = FakeDesktop::new(events.clone());
     let mut args = std::env::args().skip(1);
     let mut options = Options {
@@ -111,15 +127,9 @@ fn run() -> Result<(), String> {
             "--preview" => options.drive = false,
             "--displays" => {
                 desktop.displays = serde_json::from_str(&args.next().ok_or("missing display array")?).map_err(fail)?;
-                if !(1..=2).contains(&desktop.displays.len())
-                    || desktop.displays.iter().any(|d| {
-                        !(1..=16384).contains(&d.width_pt)
-                            || !(1..=16384).contains(&d.height_pt)
-                            || d.origin.iter().any(|n| n.unsigned_abs() > 65536)
-                            || d.scale != 1.
-                    })
-                {
-                    return Err("invalid replay layout".into());
+                display_slots(&desktop.displays)?;
+                if desktop.displays.iter().any(|d| !d.matches_pixels(d.pixel_size())) {
+                    return Err("invalid replay resolution or output exceeds 17 MP".into());
                 }
             }
             _ => return Err("usage: replay_harness [--preview] [--displays JSON]".into()),
@@ -131,7 +141,7 @@ fn run() -> Result<(), String> {
         options,
         Source::Replay,
         events,
-        runtime::signals()?,
+        interrupts,
         decode,
         move |c, v| {
             match op(&v) {
@@ -143,6 +153,12 @@ fn run() -> Result<(), String> {
                     let mut s: DesktopState = serde_json::from_value(v.clone()).map_err(fail)?;
                     if !v["windows"].is_null() {
                         s.visible_windows = serde_json::from_value(v["windows"].clone()).map_err(fail)?
+                    }
+                    if s.visible_windows
+                        .iter()
+                        .any(|w| !c.desktop.displays.iter().any(|d| d.id == w.display))
+                    {
+                        return Err("window refers to an unknown display".into());
                     }
                     c.desktop.state = s;
                     c.sync()?;

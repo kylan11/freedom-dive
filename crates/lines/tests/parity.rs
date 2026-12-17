@@ -14,6 +14,16 @@ const REPR_SENTINEL: &str = "\u{27e6}r\u{27e7}";
 const ALPHABET: &str = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_";
 
 #[test]
+fn password_prompt_warning_identifies_freedom_dive() {
+    let raw = r#"answer "Please type the verification code we sent""#;
+    let result = parse_line(raw, None, None, 0, None, false).unwrap().to_json();
+    assert_eq!(
+        result["reason"],
+        "answer text asks for a password or code: Freedom Dive never asks for one on screen"
+    );
+}
+
+#[test]
 fn close_only_accepts_a_window_reference() {
     let parse = |s| parse_line(s, None, None, 0, None, false).unwrap().to_json();
     let parsed = parse(r#"close "window 0123456789abcdef""#);

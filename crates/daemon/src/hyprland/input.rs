@@ -1,7 +1,14 @@
 use super::{
     keysyms,
+    layout::Layout,
     plan::{Button, Held, PlannedEvent},
 };
+
+pub fn motion_absolute(layout: &Layout, x: f64, y: f64) -> Result<[u32; 4], String> {
+    let (u, v) = layout.relative(x, y)?;
+    // Aim at the center of the logical point before the compositor floors the cursor.
+    Ok([2 * u + 1, 2 * v + 1, 2 * layout.width, 2 * layout.height])
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Op {

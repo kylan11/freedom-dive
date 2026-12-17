@@ -7,7 +7,6 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cerrno>
 #include <charconv>
@@ -18,6 +17,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <dlfcn.h>
+#include <filesystem>
+#include <initializer_list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -44,7 +46,6 @@ constexpr int input_rate = 16000;
 constexpr size_t audio_limit = 10 * input_rate;
 constexpr size_t tail_samples = input_rate * 320 / 1000;
 constexpr float silence = 0.0025f;
-constexpr const char *displays[] = {"upper", "lower"};
 constexpr char system_turn[] = "<|im_start|>system\n";
 constexpr char user_turn[] = "<|im_end|>\n<|im_start|>user\n";
 constexpr char model_turn[] = "<|im_end|>\n<|im_start|>assistant\n";
@@ -92,6 +93,42 @@ void require(bool ok, const string &message) {
     if (!ok) throw std::runtime_error(message);
 }
 
+struct DisplayLayout {
+    vector<string> names;
+    string grammar = grammar_cot;
+    string prompt = system_prompt_cot;
+
+    explicit DisplayLayout(string_view spec = "upper,lower") {
+        if (spec == "upper,lower") {
+            names = {"upper", "lower"};
+            return;
+        }
+        const bool single = spec == "primary";
+        require(single || spec == "left,right", "expected --displays=upper,lower, left,right or primary");
+        names = single ? vector<string>{"primary"} : vector<string>{"left", "right"};
+        auto start = grammar.find("disp ::=");
+        grammar.replace(start, grammar.find('\n', start) - start,
+                        single ? R"(disp ::= "primary")" : R"(disp ::= "left" | "right")");
+        if (single) prompt.replace(prompt.find("dual-monitor"), sizeof("dual-monitor") - 1, "single-monitor");
+        start = prompt.find("upper =");
+        prompt.replace(start, prompt.find(". Screen content", start) - start,
+                       single ? "primary = main monitor"
+                              : "left = left monitor, right = right monitor (default left unless the user names right "
+                                "or the target app is only on right in [windows])");
+        for (auto label : {"lower", "upper"}) {
+            const auto &name = string_view(label) == "lower" ? names.front() : names.back();
+            const auto pattern = string("(") + label + ", ";
+            while ((start = prompt.find(pattern)) != string::npos)
+                prompt.replace(start, pattern.size(), "(" + name + ", ");
+        }
+    }
+
+    int slot(string_view name) const {
+        const auto it = std::find(names.begin(), names.end(), name);
+        return it == names.end() ? -1 : int(it - names.begin());
+    }
+};
+
 double now_ms() {
     timespec ts{};
     require(clock_gettime(CLOCK_MONOTONIC, &ts) == 0, "monotonic clock unavailable");
@@ -109,7 +146,7 @@ void emit(json event) {
     std::fflush(wire);
 }
 
-json parse_action(const string &raw) {
+json parse_action(const string &raw, const DisplayLayout &layout) {
     const auto open = raw.find('(');
     if (open == string::npos || raw.back() != ')') return nullptr;
     const auto op = raw.substr(0, open);
@@ -122,19 +159,12 @@ json parse_action(const string &raw) {
         const bool needs_disp = op == "click" || op == "double_click" || op == "right_click" || op == "move" ||
                                 op == "drag" || op == "scroll";
         const bool opt_disp = op == "press" || op == "type";
-        if (needs_disp) {
+        if (needs_disp || (opt_disp && !body.empty() && body.front() != '"')) {
             const auto sep = body.find(", ");
-            if (sep == string::npos) return nullptr;
+            if (sep == string::npos || layout.slot(string_view(body).substr(0, sep)) < 0) return nullptr;
             display = body.substr(0, sep);
-            if (display != "upper" && display != "lower") return nullptr;
             body.erase(0, sep + 2);
-        } else if (opt_disp) {
-            if (body.rfind("upper, ", 0) == 0 || body.rfind("lower, ", 0) == 0) {
-                const auto sep = body.find(", ");
-                display = body.substr(0, sep);
-                body.erase(0, sep + 2);
-            }
-        } else if (op != "focus" && op != "close" && op != "say") {
+        } else if (!opt_disp && op != "focus" && op != "close" && op != "say") {
             return nullptr;
         }
         args = json::parse("[" + body + "]", nullptr, false);
@@ -162,15 +192,15 @@ const char *read_env(const char *primary, const char *legacy) {
     return nullptr;
 }
 
-string model_file(const char *variable, const char *legacy, const char *filename) {
+string model_file(const char *variable, const char *legacy, std::initializer_list<const char *> filenames) {
     if (const char *path = read_env(variable, legacy); path && *path) return path;
     const char *home = std::getenv("HOME");
     require(home && *home, "missing HOME for model path");
-    for (string candidate : {string(home) + "/.local/share/freedom-dive/models/qwen3-omni/" + filename,
-                             string(home) + "/.cache/freefall-phase2-models/qwen3-omni/" + filename,
-                             string(home) + "/.cache/freefall-minicpm/qwen3-omni/" + filename})
-        if (access(candidate.c_str(), F_OK) == 0) return candidate;
-    return string(home) + "/.local/share/freedom-dive/models/qwen3-omni/" + filename;
+    const auto installed = std::filesystem::path(home) / ".local/share/freedom-dive/models/qwen3-omni";
+    for (const auto &dir : {installed, std::filesystem::path(home) / ".cache/freefall-phase2-models/qwen3-omni"})
+        for (const auto *name : filenames)
+            if (std::filesystem::is_regular_file(dir / name)) return dir / name;
+    return installed / *filenames.begin();
 }
 
 string inspect(const string &path) {
@@ -246,7 +276,7 @@ bool has_second_sentence(string_view s) {
     return false;
 }
 
-bool is_standalone_stop(string_view heard) {
+bool is_idle_guard_word(string_view heard) {
     string norm;
     bool prev_space = true;
     for (unsigned char c : heard) {
@@ -260,7 +290,8 @@ bool is_standalone_stop(string_view heard) {
     }
     while (!norm.empty() && norm.back() == ' ') norm.pop_back();
     for (string_view stop : {"stop", "cancel", "abort", "halt", "nevermind", "never mind",
-                             "ferma", "fermati", "basta", "annulla", "alt", "stoppa"})
+                             "ferma", "fermati", "basta", "annulla", "alt", "stoppa",
+                             "top", "bottom", "left", "right", "up", "down"})
         if (norm == stop) return true;
     return false;
 }
@@ -339,19 +370,22 @@ mtmd::bitmap_ptr audio_bitmap(const vector<float> &pcm, int rate) {
 
 struct Input {
     string op, text;
-    std::array<string, 2> frames;
+    vector<string> frames;
     std::deque<vector<float>> audio;
     size_t samples = 0;
     unsigned epoch = 0;
 };
 
 class Inbox {
+    const DisplayLayout &layout;
     std::mutex mutex;
     std::condition_variable available;
     std::deque<Input> queue;
     std::atomic<unsigned> epoch{0};
 
 public:
+    explicit Inbox(const DisplayLayout &layout) : layout(layout) {}
+
     void push(const json &msg) {
         auto &op = msg.at("op").get_ref<const string &>();
         const bool media = op == "frame" || op == "audio";
@@ -359,9 +393,9 @@ public:
         int slot = 0;
         vector<float> pcm;
         if (op == "frame") {
-            auto &display = msg.at("display");
-            require(display == "upper" || display == "lower", "invalid display");
-            slot = display == "upper" ? 0 : 1;
+            const auto &display = msg.at("display").get_ref<const string &>();
+            slot = layout.slot(display);
+            require(slot >= 0, "frame display not in session: " + display);
             payload = base64::decode(msg.at("jpeg_b64").get_ref<const string &>());
             require(!payload.empty(), "empty JPEG");
         } else if (op == "audio") {
@@ -377,6 +411,7 @@ public:
         if (!media || queue.empty() || queue.back().op != "media") {
             auto &item = queue.emplace_back();
             item.op = media ? "media" : op;
+            if (media) item.frames.resize(layout.names.size());
             item.epoch = epoch;
         }
         auto &item = queue.back();
@@ -506,9 +541,13 @@ struct Result {
     float margin = 0;
     bool complete = false;
 
-    void parse() {
+    void parse(const DisplayLayout &layout) {
         heard = extract_heard(raw);
-        if (complete && !heard.empty()) action = parse_action(extract_action(raw));
+        if (complete && !heard.empty()) action = parse_action(extract_action(raw), layout);
+    }
+
+    bool idle_stop(bool in_flight) const {
+        return !in_flight && !action.is_null() && (action["op"] == "cancel" || is_idle_guard_word(heard));
     }
 };
 
@@ -516,19 +555,25 @@ enum class AudioStep { skip, decode, redecode, commit };
 
 struct VisualEpoch {
     uint64_t window_epoch = 0;
-    std::array<uint64_t, 2> screen_epoch{};
+    vector<uint64_t> screen_epoch;
 };
 
 struct SpeechWindow {
+    const DisplayLayout &layout;
     vector<float> live_pcm;
     StrictConfirmation confirmation;
     std::optional<Result> pending;
     VisualEpoch visual_epoch, pending_epoch;
     string window_state;
     string last_heard;
+    string changed_verb;
     bool post_cancel_mute = false;
     bool revalidate_on_pause = false;
     int silent_idle_chunks = 0;
+
+    explicit SpeechWindow(const DisplayLayout &layout) : layout(layout) {
+        visual_epoch.screen_epoch.resize(layout.names.size());
+    }
 
     void discard_pending() {
         confirmation.reset();
@@ -539,6 +584,7 @@ struct SpeechWindow {
         live_pcm.clear();
         discard_pending();
         last_heard.clear();
+        changed_verb.clear();
         silent_idle_chunks = 0;
         post_cancel_mute = false;
         revalidate_on_pause = false;
@@ -559,7 +605,7 @@ struct SpeechWindow {
         if (op != "close" && op != "focus") {
             const bool all_displays = target.is_null() || op == "type";
             for (size_t i = 0; i < visual_epoch.screen_epoch.size(); ++i)
-                if ((all_displays || target == displays[i]) &&
+                if ((all_displays || target == layout.names[i]) &&
                     pending_epoch.screen_epoch[i] != visual_epoch.screen_epoch[i])
                     stale = true;
         }
@@ -569,11 +615,88 @@ struct SpeechWindow {
         }
     }
 
+    static string structural_window_entry(string_view entry) {
+        string out;
+        out.reserve(entry.size());
+        size_t i = 0;
+        while (i < entry.size()) {
+            if (entry[i] == '(') {
+                const auto close = entry.find(')', i + 1);
+                if (close != string_view::npos) {
+                    const auto inner = entry.substr(i + 1, close - i - 1);
+                    if (inner == "focused") {
+                        out.append(entry.substr(i, close - i + 1));
+                    } else if (!out.empty() && out.back() == ' ') {
+                        out.pop_back();
+                    }
+                    i = close + 1;
+                    continue;
+                }
+            }
+            out.push_back(entry[i++]);
+        }
+        return out;
+    }
+
+    static vector<string_view> split_window_entries(string_view s) {
+        vector<string_view> parts;
+        size_t pos = 0;
+        while (pos <= s.size()) {
+            const auto sep = s.find(" | ", pos);
+            if (sep == string_view::npos) {
+                parts.push_back(s.substr(pos));
+                break;
+            }
+            parts.push_back(s.substr(pos, sep - pos));
+            pos = sep + 3;
+        }
+        return parts;
+    }
+
+    static bool target_mentions_entry(const string &target, string_view entry) {
+        const string low_t = normalize_call(target);
+        const string low_e = normalize_call(entry);
+        if (low_t.empty()) return true;
+        if (low_e.find(low_t) != string::npos) return true;
+        size_t start = 0;
+        while (start < low_t.size()) {
+            while (start < low_t.size() && !std::isalnum(static_cast<unsigned char>(low_t[start]))) ++start;
+            size_t end = start;
+            while (end < low_t.size() && std::isalnum(static_cast<unsigned char>(low_t[end]))) ++end;
+            if (end - start >= 3 && low_e.find(low_t.substr(start, end - start)) != string::npos) return true;
+            start = end;
+        }
+        return false;
+    }
+
     void update_windows(const string &windows) {
         if (windows == window_state) return;
+        const auto prev = split_window_entries(window_state);
+        const auto next = split_window_entries(windows);
+        bool structural = prev.size() != next.size();
+        bool pending_title_hit = false;
+        const bool check_title_only =
+            !structural && pending && (pending->action.at("op") == "close" || pending->action.at("op") == "focus");
+        const string pending_target =
+            check_title_only && !pending->action.at("args").empty() ? pending->action.at("args")[0].get<string>() : "";
+        if (!structural) {
+            for (size_t i = 0; i < prev.size(); ++i) {
+                if (prev[i] == next[i]) continue;
+                if (structural_window_entry(prev[i]) != structural_window_entry(next[i])) {
+                    structural = true;
+                    break;
+                }
+                if (check_title_only &&
+                    (target_mentions_entry(pending_target, prev[i]) || target_mentions_entry(pending_target, next[i]))) {
+                    pending_title_hit = true;
+                }
+            }
+        }
         window_state = windows;
-        ++visual_epoch.window_epoch;
-        validate_pending();
+        if (structural || !check_title_only || pending_title_hit) {
+            ++visual_epoch.window_epoch;
+            validate_pending();
+        }
     }
 
     void screen_changed(int i) {
@@ -607,8 +730,19 @@ struct SpeechWindow {
     }
 
     bool confirm(const Result &result, bool immediate) {
+        // A changed verb needs another decode before silence can commit it.
+        const auto verb = result.action.is_null() ? "" : result.action.at("op").get<string>();
+        const bool changed = !immediate && !verb.empty() &&
+                             ((pending && pending->action["op"] != verb) ||
+                              (!changed_verb.empty() && changed_verb != verb));
         pending.reset();
-        revalidate_on_pause = false;
+        revalidate_on_pause = changed;
+        if (changed) {
+            changed_verb = verb;
+            confirmation.reset();
+            return false;
+        }
+        changed_verb.clear();
         const auto call = result.action.is_null() ? "" : result.action.at("call").get<string>();
         if (confirmation.accept(call, result.heard, result.margin, immediate, tail_paused())) return true;
         if (confirmation.count) {
@@ -642,6 +776,7 @@ struct Mark {
 };
 
 class Engine {
+    const DisplayLayout &layout;
     llama_context *ctx;
     mtmd_context *mm;
     llama_memory_t mem;
@@ -654,8 +789,8 @@ class Engine {
     size_t extra = 0;
     Mark media_base;
     vector<int> tail_slots;
-    std::array<string, 2> screens;
-    std::array<Mark, 2> screen_start{};
+    vector<string> screens;
+    vector<Mark> screen_start;
     std::deque<string> history;
     SpeechWindow speech;
     bool listening = false;
@@ -714,7 +849,7 @@ class Engine {
         mtmd::bitmap_ptr bitmap(image.bitmap);
         mtmd_helper::video_ptr video(image.video_ctx);
         require(bitmap && !video && !mtmd_bitmap_is_audio(bitmap.get()), "invalid screen image");
-        auto chunks = prepare(bitmap.get(), string(displays[i]) + ":");
+        auto chunks = prepare(bitmap.get(), layout.names[i] + ":");
         const size_t tokens = mtmd_helper_get_n_tokens(chunks.get());
         if (!replay) reserve(tokens, i);
         screen_start[i] = {pos, extra};
@@ -760,7 +895,7 @@ class Engine {
     void rebuild(int replacing) {
         llama_memory_clear(mem, true);
         tail_slots.clear();
-        screen_start = {};
+        std::fill(screen_start.begin(), screen_start.end(), Mark{});
         extra = 0;
         pos = 0;
         feed(0, pos, prefix);
@@ -768,7 +903,7 @@ class Engine {
             feed(0, pos, tokenize(line + "\n"));
         }
         media_base = {pos, extra};
-        for (int i = 0; i < 2; ++i)
+        for (int i = 0; i < int(screens.size()); ++i)
             if (i != replacing && !screens[i].empty()) {
                 screen(i, screens[i], true);
                 tail_slots.push_back(i);
@@ -850,7 +985,7 @@ class Engine {
             feed(1, cursor, {id}, true);
         }
         llama_synchronize(ctx);
-        result.parse();
+        result.parse(layout);
         return result;
     }
 
@@ -878,6 +1013,7 @@ class Engine {
         if (in_flight && !reasoning) emit({{"event", "reasoning"}});
         reasoning = in_flight;
         action["margin"] = result.margin;
+        action["source"] = item.op;
         emit(std::move(action));
     }
 
@@ -906,9 +1042,7 @@ class Engine {
         auto result = generate(cursor, item, inbox);
         require(llama_memory_seq_pos_max(mem, 0) == pos - 1 && llama_memory_seq_pos_max(mem, 1) == cursor - 1,
                 "KV fork isolation failed");
-        const bool idle_stop = !in_flight && !result.action.is_null() &&
-                               (result.action["op"] == "cancel" ||
-                                (is_standalone_stop(result.heard) && result.action["op"] != "idle"));
+        const bool idle_stop = result.idle_stop(in_flight);
         const bool immediate = !idle_stop &&
                                (typed || (in_flight && !result.action.is_null() && result.action["op"] == "cancel"));
         const bool commit = !idle_stop && !inbox.interrupted(item) && speech.confirm(result, immediate);
@@ -929,20 +1063,17 @@ class Engine {
         if (idle_stop) {
             speech.finish(true, typed ? 0.0f : slice_rms);
             set_listening(false);
-            if (typed && reasoning && !in_flight) {
-                reasoning = false;
-                emit(parse_action("idle()"));
-            }
-            return;
-        }
-        if (commit) {
+        } else if (commit) {
             dispatch(std::move(result), item, inbox, slice_rms);
             return;
+        } else {
+            heard(result, false);
         }
-        heard(result, false);
-        if (typed && reasoning && !in_flight) {
-            reasoning = false;
-            emit(parse_action("idle()"));
+        if (typed) {
+            reasoning = in_flight;
+            auto idle = parse_action("idle()", layout);
+            idle["source"] = "text";
+            emit(std::move(idle));
         }
     }
 
@@ -967,6 +1098,11 @@ class Engine {
                 // The speech fork is gone. Replay its generated tokens, never the trailing silence.
                 auto pending = std::move(*speech.pending);
                 speech.discard_pending();
+                if (pending.idle_stop(execution.in_flight())) {
+                    speech.finish(true, rms);
+                    set_listening(false);
+                    continue;
+                }
                 reserve(model.size() + pending.ids.size() + user.size() + running.size());
                 feed(0, pos, model);
                 feed(0, pos, pending.ids);
@@ -979,7 +1115,7 @@ class Engine {
     void media(Input &item, Inbox &inbox) {
         // Drain once after image prefill, without starving audio during constant screen changes.
         for (int pass = 0; pass < 2; ++pass) {
-            for (int i = 0; i < 2; ++i) {
+            for (int i = 0; i < int(screens.size()); ++i) {
                 auto &jpeg = item.frames[i];
                 if (jpeg.empty()) continue;
                 if (jpeg != screens[i]) {
@@ -997,10 +1133,11 @@ class Engine {
     }
 
 public:
-    Engine(llama_context *ctx, mtmd_context *mm)
-        : ctx(ctx), mm(mm), mem(llama_get_memory(ctx)), vocab(llama_model_get_vocab(llama_get_model(ctx))),
-          batch(llama_batch_ext_init(ctx)), grammar_sampler(llama_sampler_init_grammar(vocab, grammar_cot, "root")),
-          candidates(llama_vocab_n_tokens(vocab)) {
+    Engine(llama_context *ctx, mtmd_context *mm, const DisplayLayout &layout)
+        : layout(layout), ctx(ctx), mm(mm), mem(llama_get_memory(ctx)), vocab(llama_model_get_vocab(llama_get_model(ctx))),
+          batch(llama_batch_ext_init(ctx)), grammar_sampler(llama_sampler_init_grammar(vocab, layout.grammar.c_str(), "root")),
+          candidates(llama_vocab_n_tokens(vocab)), screens(layout.names.size()), screen_start(layout.names.size()),
+          speech(layout) {
         require(batch && mem && grammar_sampler && mtmd_support_vision(mm) && mtmd_support_audio(mm) &&
                     mtmd_get_audio_sample_rate(mm) > 0,
                 "missing grammar, memory, vision or audio support");
@@ -1008,7 +1145,7 @@ public:
                                                  setting("FREEDOM_DIVE_OMNI_CONFIRM", "FREEFALL_OMNI_CONFIRM", 3));
         for (int id = 0; id < int(candidates.size()); ++id)
             if (!llama_vocab_is_eog(vocab, id) && llama_vocab_is_control(vocab, id)) blocked.push_back(id);
-        prefix = tokenize(string(system_turn) + system_prompt_cot + user_turn, true);
+        prefix = tokenize(string(system_turn) + layout.prompt + user_turn, true);
         user = tokenize(user_turn, true);
         model = tokenize(model_turn, true);
         running = tokenize("[running]\n");
@@ -1071,13 +1208,72 @@ bool accepts(const char *grammar, const string &call) {
     return std::any_of(g->stacks.begin(), g->stacks.end(), [](const auto &s) { return s.empty(); });
 }
 
+std::filesystem::path backend_directory() {
+    Dl_info info{};
+    require(dladdr(reinterpret_cast<const void *>(&ggml_backend_load_all_from_path), &info) && info.dli_fname,
+            "cannot locate loaded ggml library");
+    return std::filesystem::canonical(info.dli_fname).parent_path();
+}
+
+void check_layout(const string &spec) {
+    const DisplayLayout layout(spec);
+    if (spec == "upper,lower") {
+        require(layout.prompt == system_prompt_cot && layout.grammar == grammar_cot, "stacked prompt or grammar");
+    } else {
+        require(layout.prompt.find("upper") == string::npos && layout.prompt.find("lower") == string::npos &&
+                    layout.prompt.find("click(" + layout.names.front() + ", ") != string::npos &&
+                    layout.prompt.find("double_click(" + layout.names.back() + ", ") != string::npos,
+                "wrong display examples");
+    }
+    Inbox inbox(layout);
+    for (string name : {"upper", "lower", "left", "right", "primary", "unknown"}) {
+        const bool present = layout.slot(name) >= 0;
+        for (const string &call : {"click(" + name + ", \"A\")", "press(" + name + ", \"left\")",
+                                   "type(" + name + ", \"box\", \"hello\")"}) {
+            const auto action = parse_action(call, layout);
+            require(accepts(layout.grammar.c_str(), "heard(\"test\") " + call) == present &&
+                        (present ? !action.is_null() && action.at("display") == name : action.is_null()),
+                    "display grammar or parser: " + call);
+        }
+        bool accepted = true;
+        try {
+            inbox.push({{"op", "frame"}, {"display", name}, {"jpeg_b64", base64::encode("first")}});
+        } catch (const std::runtime_error &) {
+            accepted = false;
+        }
+        require(accepted == present, "invalid frame routing");
+    }
+    for (const auto &name : layout.names)
+        inbox.push({{"op", "frame"}, {"display", name}, {"jpeg_b64", base64::encode(name)}});
+    require(inbox.pop().frames == layout.names, "independent latest frame per display");
+    SpeechWindow speech(layout);
+    for (size_t i = 0; i < layout.names.size(); ++i) {
+        Result result;
+        result.action = parse_action("click(" + layout.names[i] + ", \"A\")", layout);
+        speech.pending = result;
+        speech.pending_epoch = speech.visual_epoch;
+        for (size_t j = 0; j < layout.names.size(); ++j)
+            if (j != i) speech.screen_changed(j);
+        require(speech.pending.has_value(), "unrelated frame discarded action");
+        speech.screen_changed(i);
+        require(!speech.pending, "changed frame retained stale action");
+    }
+    const size_t images = layout.names.size() * 768;
+    require(!needs_compaction(context_limit - images, images) && needs_compaction(context_limit - images, images + 1),
+            "screen KV boundary");
+    std::printf("PASS %s prompt, grammar, actions, coalescing, pending validation and KV bounds\n", spec.c_str());
+}
+
 void self_test(const string &path) {
+    require(std::filesystem::is_directory(backend_directory()), "missing ggml backend directory");
+    for (auto spec : {"upper,lower", "left,right", "primary"}) check_layout(spec);
+    const DisplayLayout layout;
     auto allowed = [](const string &call) { return accepts(grammar_cot, "heard(\"test\") " + call); };
     auto check = [&](const string &call, const string &op, const json &display, const vector<string> &args) {
         const string raw = "heard(\"test\") " + call;
         require(allowed(call), "grammar mismatch " + raw);
         require(extract_heard(raw) == "test" && extract_action(raw) == call, "heard/action split");
-        auto action = parse_action(extract_action(raw));
+        auto action = parse_action(extract_action(raw), layout);
         require(action == json{{"event", "action"}, {"op", op}, {"display", display}, {"call", call}, {"args", args}},
                 "invalid action " + call);
         action["ts_ms"] = now_ms();
@@ -1114,13 +1310,22 @@ void self_test(const string &path) {
     require(!accepts(grammar_cot, "idle()") && accepts(grammar_cot, "heard(\"stop\") cancel()") &&
                 !accepts(grammar_cot, "heard(\"\") idle()") && extract_action("heard(\"unfinished").empty(),
             "require complete heard prefix");
-    require(is_standalone_stop("Stop!") && is_standalone_stop("  fermati. ") && is_standalone_stop("Never mind") &&
-                !is_standalone_stop("stop the music") && !is_standalone_stop("scroll down"),
-            "standalone stop classifier");
+    Result guard;
+    for (auto call : {"focus(\"upper\")", "click(upper, \"button\")"}) {
+        guard.action = parse_action(call, layout);
+        for (auto word : {"Stop!", "  fermati. ", "Never mind", "Top.", "BOTTOM", "left", "right", "up", "down"}) {
+            guard.heard = word;
+            require(guard.idle_stop(false) && !guard.idle_stop(true), "isolated word while idle");
+        }
+        for (auto command : {"stop the music", "scroll down", "focus upper", "close terminal on the right"}) {
+            guard.heard = command;
+            require(!guard.idle_stop(false), "complete command mistaken for an idle stop");
+        }
+    }
     require(extract_heard("heard(\"stop\")") == "stop" && extract_action("heard(\"stop\")cancel()").empty(),
             "separate heard text from a missing or malformed action");
     for (string bad : {"scroll(upper, \"list\", \"left\")", "scroll(lower, \"a\", \"b\", \"up\")", "scroll(lower, \"\", \"up\")"})
-        require(!allowed(bad) && parse_action(bad).is_null(), "invalid scroll accepted");
+        require(!allowed(bad) && parse_action(bad, layout).is_null(), "invalid scroll accepted");
     require(token_limit == 96 && turn_state("", false) == "[state: idle]\n" &&
                 turn_state("[windows] kitty", true) == "[windows] kitty\n[state: running]\n", "turn formatting");
     Execution queue;
@@ -1157,9 +1362,9 @@ void self_test(const string &path) {
     require(live.size() == 160000 && std::equal(pcm.begin(), pcm.end(), live.end() - pcm.size()), "audio cap");
     std::puts("PASS base64, PCM16LE, streaming resampler and 10 s audio cap");
 
-    Inbox q;
+    Inbox q(layout);
     for (string frame : {"first", "latest"}) {
-        for (auto display : displays)
+        for (const auto &display : layout.names)
             q.push({{"op", "frame"}, {"display", display}, {"jpeg_b64", base64::encode(frame)}});
         q.push({{"op", "audio"}, {"pcm_b64", frame == "first" ? base64::encode(bytes) : "AAA="}});
     }
@@ -1192,7 +1397,7 @@ void self_test(const string &path) {
                 policy.accept(right, "", 0.0f, true, false) && policy.accept("cancel()", "", -0.5f, true, false) &&
                 policy.accept(left, "", 0.17f, false, true), "margin, typed, running cancel and pause policy");
 
-    SpeechWindow speech;
+    SpeechWindow speech(layout);
     const vector<float> voice(5600, 0.02f), quiet(5600, 0.001f);
     auto push = [&](const vector<float> &chunk) { return speech.append(chunk, pcm_rms(chunk)); };
     require(push(quiet) == AudioStep::skip && speech.live_pcm.empty(), "pure silence guard");
@@ -1205,8 +1410,8 @@ void self_test(const string &path) {
     candidate.first_ts = 10;
     candidate.margin = 1.0f;
     candidate.complete = true;
-    candidate.parse();
-    Inbox outcomes;
+    candidate.parse(layout);
+    Inbox outcomes(layout);
     outcomes.push({{"op", "note"}, {"text", "[done] click"}});
     auto done = outcomes.pop();
     Input next;
@@ -1235,7 +1440,7 @@ void self_test(const string &path) {
     require(!speech.pending && !speech.confirmation.count && push(quiet) == AudioStep::redecode &&
                 push(quiet) == AudioStep::skip, "changed lower frame re-evaluates lower action once");
     auto upper = candidate;
-    upper.action = parse_action("scroll(upper, \"down\")");
+    upper.action = parse_action("scroll(upper, \"down\")", layout);
     pend(upper);
     speech.screen_changed(1);
     require(speech.pending && speech.confirmation.count == 1, "lower video preserves an upper action");
@@ -1243,7 +1448,7 @@ void self_test(const string &path) {
     require(!speech.pending && !speech.confirmation.count && push(quiet) == AudioStep::redecode,
             "changed upper frame re-evaluates upper action once");
     auto reply = candidate;
-    reply.action = parse_action("say(\"Sì, ti sento.\")");
+    reply.action = parse_action("say(\"Sì, ti sento.\")", layout);
     pend(reply);
     speech.screen_changed(0);
     speech.screen_changed(1);
@@ -1251,7 +1456,7 @@ void self_test(const string &path) {
     require(speech.pending && push(quiet) == AudioStep::commit, "say survives screen and window updates");
     for (string call : {"close(\"kitty\")", "focus(\"com.t3tools.T3Code\")"}) {
         auto win_op = candidate;
-        win_op.action = parse_action(call);
+        win_op.action = parse_action(call, layout);
         pend(win_op);
         speech.screen_changed(0);
         speech.screen_changed(1);
@@ -1261,7 +1466,7 @@ void self_test(const string &path) {
         require(!speech.pending && push(quiet) == AudioStep::redecode, "close/focus re-evaluate on window change");
     }
     auto unbound = candidate;
-    unbound.action = parse_action("press(\"space\")");
+    unbound.action = parse_action("press(\"space\")", layout);
     for (int i = 0; i < 2; ++i) {
         pend(unbound);
         speech.screen_changed(i);
@@ -1269,13 +1474,33 @@ void self_test(const string &path) {
                 "either frame re-evaluates an unbound action");
     }
     auto typed_cross = candidate;
-    typed_cross.action = parse_action("type(lower, \"box\", \"1234\")");
+    typed_cross.action = parse_action("type(lower, \"box\", \"1234\")", layout);
     for (int i = 0; i < 2; ++i) {
         pend(typed_cross);
         speech.screen_changed(i);
         require(!speech.pending && !speech.confirmation.count && push(quiet) == AudioStep::redecode,
                 "either frame re-evaluates a potentially cross-monitor type action");
     }
+    speech.reset();
+    // Title-only edits on an unrelated window must not discard a pending close/focus for another window.
+    speech.update_windows(
+        "[windows] lower: brave-browser (Brave 1) handle=0xff0101 left xywh=15,1150,1698,1350 | "
+        "lower: kitty handle=0xff0102 right xywh=1723,1150,1698,1350 (focused)");
+    Result close_kitty = candidate;
+    close_kitty.action = parse_action("close(\"kitty\")", layout);
+    pend(close_kitty);
+    speech.update_windows(
+        "[windows] lower: brave-browser (Brave 2) handle=0xff0101 left xywh=15,1150,1698,1350 | "
+        "lower: kitty handle=0xff0102 right xywh=1723,1150,1698,1350 (focused)");
+    require(speech.pending && push(quiet) == AudioStep::commit,
+            "unrelated window title edit preserves pending close");
+    speech.reset();
+    pend(close_kitty);
+    speech.update_windows(
+        "[windows] lower: brave-browser (Brave 2) handle=0xff0101 left xywh=15,1150,1698,1350 | "
+        "lower: kitty (Updated) handle=0xff0102 right xywh=1723,1150,1698,1350 (focused)");
+    require(!speech.pending && push(quiet) == AudioStep::redecode,
+            "target window title edit invalidates pending close");
     speech.reset();
     std::puts("PASS completion requires new input, window and per-display silent-tail validation");
     require(push(voice) == AudioStep::decode && !speech.confirm(candidate, false) && speech.pending &&
@@ -1291,6 +1516,14 @@ void self_test(const string &path) {
             "incomplete speech invalidates pending action");
     speech.reset();
     vector<float> paused = voice;
+    auto changed = candidate;
+    changed.action = parse_action("close(\"kitty\")", layout);
+    require(push(voice) == AudioStep::decode && !speech.confirm(candidate, false) &&
+                !speech.confirm(changed, false) && !speech.pending && push(quiet) == AudioStep::redecode,
+            "changed verb cannot commit on silence");
+    require(!speech.confirm(candidate, false) && !speech.confirm(changed, false) &&
+                speech.confirm(changed, false), "changed verb requires fresh agreement");
+    speech.reset();
     std::fill(paused.end() - tail_samples, paused.end(), 0.0f);
     require(push(paused) == AudioStep::decode && speech.tail_paused() && speech.confirm(candidate, false),
             "320ms trailing pause");
@@ -1309,8 +1542,9 @@ void self_test(const string &path) {
     std::puts("freedom-dive-omni self-test passed (CPU only, no model load)");
 }
 
-void run(const string &path) {
-    auto projector = model_file("FREEDOM_DIVE_OMNI_MMPROJ", "FREEFALL_OMNI_MMPROJ", "mmproj-Qwen3-Omni-30B-A3B-Instruct-Q8_0.gguf");
+void run(const string &path, const DisplayLayout &layout) {
+    auto projector = model_file("FREEDOM_DIVE_OMNI_MMPROJ", "FREEFALL_OMNI_MMPROJ",
+                                {"mmproj-Qwen3-Omni-30B-A3B-Instruct-Q8_0.gguf"});
     require(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU), "no GPU backend registered");
     auto mp = llama_model_default_params();
     mp.n_gpu_layers = 99;
@@ -1337,8 +1571,8 @@ void run(const string &path) {
     params.image_min_tokens = 128;
     mtmd::context_ptr mm(mtmd_init_from_file(projector.c_str(), model.get(), params));
     require(bool(mm), "projector initialization failed");
-    Engine engine(ctx.get(), mm.get());
-    Inbox inbox;
+    Engine engine(ctx.get(), mm.get(), layout);
+    Inbox inbox(layout);
     emit({{"event", "ready"}, {"model", "qwen3-omni-30b-a3b"}});
     Reader reader(inbox);
     for (;;) {
@@ -1361,15 +1595,25 @@ int main(int argc, char **argv) try {
     };
     llama_log_set(log, nullptr);
     mtmd_helper_log_set(log, nullptr);
-    auto path = model_file("FREEDOM_DIVE_OMNI_MODEL", "FREEFALL_OMNI_MODEL", "Qwen3-Omni-30B-A3B-Instruct-IQ3_M.gguf");
-    if (argc == 2 && string_view(argv[1]) == "--self-test") {
+    bool test = false;
+    std::optional<string_view> displays;
+    constexpr string_view flag = "--displays=";
+    for (int i = 1; i < argc; ++i) {
+        const string_view arg(argv[i]);
+        if (arg == "--self-test" && !test) test = true;
+        else if (arg.substr(0, flag.size()) == flag && !displays) displays = arg.substr(flag.size());
+        else throw std::runtime_error("usage: freedom-dive-omni [--self-test] [--displays=upper,lower|left,right|primary]");
+    }
+    const DisplayLayout layout(displays.value_or("upper,lower"));
+    auto path = model_file("FREEDOM_DIVE_OMNI_MODEL", "FREEFALL_OMNI_MODEL",
+                           {"Qwen3-Omni-30B-A3B-Instruct-IQ3_M.gguf", "Qwen3-Omni-30B-A3B-Instruct-Q4_K_M.gguf"});
+    if (test) {
         self_test(path);
     } else {
-        require(argc == 1, "usage: freedom-dive-omni [--self-test]");
         inspect(path);
-        ggml_backend_load_all_from_path(LLAMA_BIN);
+        ggml_backend_load_all_from_path(backend_directory().c_str());
         llama_backend_init();
-        run(path);
+        run(path, layout);
         llama_backend_free();
     }
     std::fclose(wire);

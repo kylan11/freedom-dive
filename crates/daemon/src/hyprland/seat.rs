@@ -341,18 +341,11 @@ impl Seat {
             let t = self.start.elapsed().as_millis() as u32;
             match op {
                 Op::Motion { x, y } => {
-                    let (u, v) = self.layout.relative(x, y)?;
+                    let [u, v, width, height] = input::motion_absolute(&self.layout, x, y)?;
                     if !releasing {
                         self.cursor.check(self.compositor.cursor()?)?;
                     }
-                    // Aim at pixel centers so normalized coordinates cannot round down a pixel.
-                    self.pointer.motion_absolute(
-                        t,
-                        2 * u + 1,
-                        2 * v + 1,
-                        2 * self.layout.width,
-                        2 * self.layout.height,
-                    );
+                    self.pointer.motion_absolute(t, u, v, width, height);
                     self.pointer.frame();
                     self.queue.roundtrip(&mut Events::default()).map_err(err)?;
                     self.cursor
@@ -444,12 +437,7 @@ impl InputBackend for Seat {
         }
         self.previous = Instant::now();
         let point = self.compositor.cursor()?;
-        if self
-            .layout
-            .outputs
-            .iter()
-            .any(|o| point.0.abs_diff(o.x) <= 2 && point.1.abs_diff(o.y) <= 2)
-        {
+        if self.layout.at_corner(point) {
             self.stop.store(true, Ordering::Release);
             return Ok(Decision::KillAll);
         }

@@ -1,4 +1,6 @@
-use crate::types::{DesktopState, DisplayInfo, KeyboardTarget, VisibleWindow, WorkspaceInfo};
+use crate::types::{
+    DesktopState, DisplayInfo, KeyboardTarget, VisibleWindow, WorkspaceInfo, display_slots, valid_pixels,
+};
 use serde::Deserialize;
 use std::cell::Cell;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -330,8 +332,8 @@ impl Monitor {
             && w.workspace.name == self.visible_workspace()
             && w.size[0] > 0
             && w.size[1] > 0
-            && w.at[0] < self.output.x + self.output.width
-            && w.at[1] < self.output.y + self.output.height
+            && w.at[0] < self.output.x + self.output.width_pt()
+            && w.at[1] < self.output.y + self.output.height_pt()
             && w.at[0].saturating_add(w.size[0]) > self.output.x
             && w.at[1].saturating_add(w.size[1]) > self.output.y
     }
@@ -401,10 +403,33 @@ pub struct Output {
     pub name: String,
     pub x: i32,
     pub y: i32,
-    pub width: i32,
-    pub height: i32,
+    #[serde(rename = "width")]
+    width_px: i32,
+    #[serde(rename = "height")]
+    height_px: i32,
     scale: f64,
     transform: i32,
+}
+
+impl Output {
+    fn width_pt(&self) -> i32 {
+        (f64::from(self.width_px) / self.scale).round() as i32
+    }
+
+    fn height_pt(&self) -> i32 {
+        (f64::from(self.height_px) / self.scale).round() as i32
+    }
+
+    pub fn display(&self, index: usize) -> DisplayInfo {
+        DisplayInfo {
+            id: index as u32 + 1,
+            name: self.name.clone(),
+            width_pt: self.width_pt(),
+            height_pt: self.height_pt(),
+            origin: [self.x, self.y],
+            scale: self.scale,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -418,37 +443,20 @@ pub struct Layout {
 
 impl Layout {
     fn new(mut outputs: Vec<Output>) -> Result<Self, String> {
-        if outputs.len() > 2 {
-            return Err("Omni supports at most two displays".into());
-        }
-        if outputs.is_empty()
-            || outputs.iter().any(|o| {
-                o.scale != 1.0
-                    || o.transform != 0
-                    || !(1..=16384).contains(&o.width)
-                    || !(1..=16384).contains(&o.height)
-                    || o.x.unsigned_abs() > 65536
-                    || o.y.unsigned_abs() > 65536
-            })
-        {
-            return Err("Freedom Dive requires unrotated displays at scale 1".into());
-        }
-        outputs.sort_by_key(|o| (o.y, o.x));
-        let x = outputs.iter().map(|o| o.x).min().unwrap();
-        let y = outputs.iter().map(|o| o.y).min().unwrap();
-        let width = (outputs.iter().map(|o| o.x + o.width).max().unwrap() - x) as u32;
-        let height = (outputs.iter().map(|o| o.y + o.height).max().unwrap() - y) as u32;
-        if u64::from(width) * u64::from(height) > 16_000_000 {
-            return Err("desktop exceeds the 16 MP frame limit".into());
-        }
-        for (i, a) in outputs.iter().enumerate() {
-            if outputs[..i]
-                .iter()
-                .any(|b| a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height)
-            {
-                return Err("overlapping outputs are not supported".into());
+        for output in &outputs {
+            if output.transform != 0 {
+                return Err("rotated or flipped displays are not supported (transform must be 0)".into());
+            }
+            if !valid_pixels([output.width_px as usize, output.height_px as usize]) {
+                return Err("invalid display resolution or output exceeds 17 MP".into());
             }
         }
+        outputs.sort_by_key(|o| (o.y, o.x));
+        let displays: Vec<_> = outputs.iter().enumerate().map(|(i, o)| o.display(i)).collect();
+        display_slots(&displays)?;
+        let [x, y] = crate::types::origin(&displays);
+        let width = (outputs.iter().map(|o| o.x + o.width_pt()).max().unwrap() - x) as u32;
+        let height = (outputs.iter().map(|o| o.y + o.height_pt()).max().unwrap() - y) as u32;
         Ok(Self {
             outputs,
             x,
@@ -459,26 +467,19 @@ impl Layout {
     }
 
     pub fn displays(&self) -> Vec<DisplayInfo> {
+        self.outputs.iter().enumerate().map(|(i, o)| o.display(i)).collect()
+    }
+
+    pub fn at_corner(&self, (x, y): (i32, i32)) -> bool {
         self.outputs
             .iter()
-            .enumerate()
-            .map(|(i, o)| DisplayInfo {
-                id: i as u32 + 1,
-                name: o.name.clone(),
-                width_pt: o.width,
-                height_pt: o.height,
-                origin: [o.x, o.y],
-                scale: 1.0,
-            })
-            .collect()
+            .any(|o| x.abs_diff(o.x) <= 2 && y.abs_diff(o.y) <= 2)
     }
 
     pub fn relative(&self, x: f64, y: f64) -> Result<(u32, u32), String> {
-        if !self
-            .outputs
-            .iter()
-            .any(|o| x >= o.x as f64 && y >= o.y as f64 && x < (o.x + o.width) as f64 && y < (o.y + o.height) as f64)
-        {
+        if !self.outputs.iter().any(|o| {
+            x >= o.x as f64 && y >= o.y as f64 && x < (o.x + o.width_pt()) as f64 && y < (o.y + o.height_pt()) as f64
+        }) {
             return Err("target is outside the visible outputs".into());
         }
         Ok(((x - self.x as f64) as u32, (y - self.y as f64) as u32))
@@ -705,6 +706,107 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, MouseMove { x, y } if layout.relative(*x, *y).is_err()))
         );
+    }
+
+    #[test]
+    fn fractional_scales_use_logical_clients_cursor_and_pointer_extents() {
+        use crate::hyprland::input::motion_absolute;
+        for (scale, w, h) in [
+            (0.5, 3840, 2160),
+            (1.25, 1536, 864),
+            (1.5, 1280, 720),
+            (2., 960, 540),
+            (4., 480, 270),
+        ] {
+            let mut monitor = serde_json::from_str::<Vec<Monitor>>(MONITORS).unwrap().remove(0);
+            let o = &mut monitor.output;
+            o.width_px = 1920;
+            o.height_px = 1080;
+            o.scale = scale;
+            o.x = -w;
+            o.y = -10;
+            let layout = Layout::new(vec![o.clone()]).unwrap();
+            let displays = layout.displays();
+            let d = &displays[0];
+            assert_eq!(d.scale, scale);
+            assert_eq!(d.slot(&displays), "primary");
+            assert_eq!(d.rect(&displays), [0, 0, w, h]);
+            assert_eq!(d.pixel_size(), [1920, 1080]);
+            assert_eq!(layout.relative(-0.5, -0.5), Ok((w as u32 - 1, 9)));
+            assert!(layout.relative(0., -1.).is_err());
+            assert!(layout.at_corner((-w + 2, -8)));
+            assert!(!layout.at_corner((-w + 3, -10)));
+            assert_eq!(
+                motion_absolute(&layout, -0.5, -0.5).unwrap(),
+                [2 * w as u32 - 1, 19, 2 * w as u32, 2 * h as u32]
+            );
+            let mut client = serde_json::from_str::<Vec<Window>>(CLIENTS).unwrap().remove(0);
+            client.at = [-w + 15, 10];
+            client.size = [100, 30];
+            let shown = visible(&layout, std::slice::from_ref(&monitor), std::slice::from_ref(&client));
+            assert_eq!(shown[0].bounds, [15, 20, 100, 30]);
+            client.at[0] = 0;
+            assert!(!monitor.shows(&client));
+        }
+        with_mock(vec![("j/cursorpos", r#"{"x":-1,"y":-1}"#)], |ipc| {
+            Cursor::default().motion((-1, -1), ipc.cursor().unwrap()).unwrap();
+        });
+    }
+
+    #[test]
+    fn scaled_output_boundaries_allow_rounding_and_reject_overlap_rotation_and_bad_scale() {
+        let mut a = dual_layout().outputs.remove(0);
+        a.x = -1920;
+        a.y = 0;
+        a.width_px = 3840;
+        a.height_px = 2160;
+        a.scale = 2.;
+        let mut b = dual_layout().outputs.remove(1);
+        b.width_px = 1920;
+        b.height_px = 1080;
+        let layout = Layout::new(vec![a.clone(), b.clone()]).unwrap();
+        assert_eq!((layout.width, layout.height), (3840, 1080));
+        assert!(layout.at_corner((0, 0)));
+        assert_eq!(layout.relative(0.5, 0.5), Ok((1920, 0)));
+        assert_eq!(display_slots(&layout.displays()).unwrap(), "left,right");
+        b.x = -1;
+        assert!(
+            Layout::new(vec![a.clone(), b.clone()])
+                .unwrap_err()
+                .contains("overlapping")
+        );
+        for bad in [0., 0.49, 4.01, f64::NAN, f64::INFINITY] {
+            b.scale = bad;
+            assert!(Layout::new(vec![b.clone()]).unwrap_err().contains("scale"));
+        }
+        a.transform = 1;
+        assert!(Layout::new(vec![a]).unwrap_err().contains("transform"));
+        b.scale = 1.5;
+        b.width_px = 2560;
+        let d = Layout::new(vec![b.clone()]).unwrap().displays().remove(0);
+        assert_eq!(d.width_pt, 1707);
+        assert!(d.matches_pixels([2560, 1080]));
+        assert!(d.matches_pixels([2561, 1080]));
+        assert!(!d.matches_pixels([2562, 1080]));
+        assert!(!d.matches_pixels([1707, 720]));
+        b.width_px = 8192;
+        b.height_px = 2160;
+        assert!(Layout::new(vec![b]).unwrap_err().contains("17 MP"));
+    }
+
+    #[test]
+    fn capture_limits_apply_to_physical_outputs_without_counting_empty_space() {
+        let mut outputs = dual_layout().outputs;
+        for (i, o) in outputs.iter_mut().enumerate() {
+            o.width_px = 5120;
+            o.height_px = 3200;
+            o.scale = 1.25;
+            o.x = 0;
+            o.y = i as i32 * 2600;
+        }
+        let layout = Layout::new(outputs).unwrap();
+        assert_eq!((layout.width, layout.height), (4096, 5160));
+        assert!(layout.relative(0., 2570.).is_err());
     }
 
     #[test]

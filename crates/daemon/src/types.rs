@@ -3,6 +3,11 @@ use std::sync::Arc;
 
 pub type Rect = [i32; 4];
 pub type Point = [i32; 2];
+pub const MAX_OUTPUT_PIXELS: usize = 17_000_000;
+
+pub fn valid_pixels([w, h]: [usize; 2]) -> bool {
+    (1..=16384).contains(&w) && (1..=16384).contains(&h) && w * h <= MAX_OUTPUT_PIXELS
+}
 
 pub fn contains([x, y, w, h]: Rect, [px, py]: Point) -> bool {
     x <= px && px < x.saturating_add(w) && y <= py && py < y.saturating_add(h)
@@ -73,23 +78,68 @@ impl DisplayInfo {
         let Some(other) = displays.iter().find(|d| d.id != self.id) else {
             return "primary";
         };
-        if self.origin[1] < other.origin[1] {
-            "upper"
-        } else if self.origin[1] > other.origin[1] {
-            "lower"
-        } else if self.origin[0] < other.origin[0] {
+        let center = |d: &Self| {
+            [
+                2 * i64::from(d.origin[0]) + i64::from(d.width_pt),
+                2 * i64::from(d.origin[1]) + i64::from(d.height_pt),
+            ]
+        };
+        let [x, y] = center(self);
+        let [u, v] = center(other);
+        let (dx, dy) = (x.abs_diff(u), y.abs_diff(v));
+        let stacked = self.origin[1].saturating_add(self.height_pt) <= other.origin[1]
+            || other.origin[1].saturating_add(other.height_pt) <= self.origin[1];
+        if dy > dx || (dy == dx && stacked) {
+            if y < v { "upper" } else { "lower" }
+        } else if x < u {
             "left"
         } else {
             "right"
         }
     }
     pub fn slot(&self, displays: &[Self]) -> &'static str {
-        if matches!(self.label(displays), "lower" | "right") {
-            "lower"
-        } else {
-            "upper"
+        self.label(displays)
+    }
+
+    pub fn pixel_size(&self) -> [usize; 2] {
+        [self.width_pt, self.height_pt].map(|n| (f64::from(n) * self.scale).round() as usize)
+    }
+
+    pub fn matches_pixels(&self, size: [usize; 2]) -> bool {
+        valid_pixels(size) && size.map(|px| (px as f64 / self.scale).round() as i32) == [self.width_pt, self.height_pt]
+    }
+}
+
+pub fn display_slots(displays: &[DisplayInfo]) -> Result<&'static str, String> {
+    if !(1..=2).contains(&displays.len()) {
+        return Err("Omni requires one or two displays".into());
+    }
+    for d in displays {
+        if !(0.5..=4.0).contains(&d.scale) {
+            return Err("display scale must be finite and between 0.5 and 4".into());
+        }
+        if d.origin.iter().any(|n| n.unsigned_abs() > 65536)
+            || !(1..=32768).contains(&d.width_pt)
+            || !(1..=32768).contains(&d.height_pt)
+        {
+            return Err("invalid logical display geometry".into());
         }
     }
+    let [a, b] = displays else { return Ok("primary") };
+    if a.id == b.id || a.name == b.name {
+        return Err("duplicate display id or name".into());
+    }
+    if a.origin[0] < b.origin[0] + b.width_pt
+        && b.origin[0] < a.origin[0] + a.width_pt
+        && a.origin[1] < b.origin[1] + b.height_pt
+        && b.origin[1] < a.origin[1] + a.height_pt
+    {
+        return Err("overlapping logical outputs are not supported".into());
+    }
+    Ok(match a.slot(displays) {
+        "upper" | "lower" => "upper,lower",
+        _ => "left,right",
+    })
 }
 
 pub fn origin(displays: &[DisplayInfo]) -> Point {
@@ -117,14 +167,18 @@ impl RawDisplayFrame {
         seq: u64,
         ts_ms: f64,
     ) -> Result<Self, String> {
-        let (width, height) = (display.width_pt as usize, display.height_pt as usize);
-        if width == 0
-            || height == 0
-            || width > 16384
-            || height > 16384
-            || width * height > 16_000_000
-            || rgb.len() != width * height * 3
-        {
+        Self::from_rgb(display, displays, display.pixel_size(), rgb, seq, ts_ms)
+    }
+
+    pub fn from_rgb(
+        display: &DisplayInfo,
+        displays: &[DisplayInfo],
+        [width, height]: [usize; 2],
+        rgb: Vec<u8>,
+        seq: u64,
+        ts_ms: f64,
+    ) -> Result<Self, String> {
+        if !display.matches_pixels([width, height]) || rgb.len() != width * height * 3 {
             return Err("invalid RGB dimensions".into());
         }
         Ok(Self {
@@ -139,11 +193,45 @@ impl RawDisplayFrame {
             ts_ms,
         })
     }
-    pub fn slot(&self) -> &'static str {
-        if matches!(self.label.as_str(), "lower" | "right") {
-            "lower"
-        } else {
-            "upper"
+    pub fn slot(&self) -> &str {
+        &self.label
+    }
+
+    pub fn pixel_rect(&self) -> Rect {
+        [0, 0, self.width as i32, self.height as i32]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slot_order_uses_centers_and_vertical_nonoverlap_for_ties() {
+        let monitor = |id, [x, y, w, h]: Rect| DisplayInfo {
+            id,
+            name: format!("DP-{id}"),
+            origin: [x, y],
+            width_pt: w,
+            height_pt: h,
+            scale: 1.,
+        };
+        for (a, b, slots) in [
+            ([760, -1080, 1920, 1080], [0, 0, 3440, 1440], ["upper", "lower"]),
+            ([0, 0, 2560, 1440], [2560, 180, 1920, 1080], ["left", "right"]),
+            ([-100, 5, 100, 100], [0, 0, 100, 100], ["left", "right"]),
+            ([0, 0, 100, 100], [100, 100, 100, 100], ["upper", "lower"]),
+            ([0, 0, 100, 200], [100, 100, 100, 200], ["left", "right"]),
+        ] {
+            let displays = [monitor(2, b), monitor(1, a)];
+            assert_eq!(display_slots(&displays).unwrap(), slots.join(","));
+            for (display, label) in displays.iter().rev().zip(slots) {
+                assert_eq!(display.slot(&displays), label);
+            }
         }
+        let d = monitor(1, [0, 0, 100, 100]);
+        assert!(display_slots(&[]).is_err());
+        assert!(display_slots(&[d.clone(), d.clone()]).is_err());
+        assert_eq!(display_slots(&[d]).unwrap(), "primary");
     }
 }

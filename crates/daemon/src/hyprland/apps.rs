@@ -1,11 +1,12 @@
 use super::layout::err;
-use crate::types::Application;
+use crate::{targets::self_app, types::Application};
 use gio::glib::SpawnFlags;
 use gio::prelude::*;
 use gio::{AppInfo, AppLaunchContext, DesktopAppInfo};
 
 fn permitted(id: &str) -> bool {
     id.ends_with(".desktop")
+        && !self_app(id)
         && id.len() <= 240
         && !id.starts_with(['-', '.'])
         && !id.contains(['/', '\\'])
@@ -68,6 +69,20 @@ pub fn launch(id: &str) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn own_desktop_entries_never_reach_gio() {
+        for id in [
+            "freedom-dive",
+            "freedom-dive.desktop",
+            "freefall-live",
+            "freefall-live.desktop",
+            "Freedom-Dive.desktop",
+        ] {
+            assert!(!permitted(id));
+            assert_eq!(launch(id).unwrap_err(), "select an installed desktop application");
+        }
+    }
+
     #[test]
     fn only_desktop_ids() {
         assert!(permitted("org.example.Test.desktop"));

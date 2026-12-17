@@ -17,8 +17,7 @@ fn spans(src: usize, dst: usize) -> Vec<std::ops::Range<usize>> {
 // Round each axis independently to match the reference BOX filter.
 fn resize(frame: &RawDisplayFrame, rect: Rect, width: usize, height: usize) -> Vec<u8> {
     let [x, y, w, h] = rect;
-    let x = (x - frame.rect[0]) as usize;
-    let y = (y - frame.rect[1]) as usize;
+    let (x, y) = (x as usize, y as usize);
     let xs = spans(w as usize, width);
     let mut dst = Vec::with_capacity(width * height * 3);
     let mut sum = vec![[0u32; 3]; width];
@@ -48,12 +47,13 @@ fn resize(frame: &RawDisplayFrame, rect: Rect, width: usize, height: usize) -> V
     dst
 }
 
+/// The crop is in buffer pixels, relative to this output.
 pub fn jpeg(frame: &RawDisplayFrame, rect: Rect, width: usize, height: usize, quality: i32) -> Result<Vec<u8>, String> {
     let [x, y, w, h] = rect;
     if w <= 0
         || h <= 0
-        || !contains(frame.rect, [x, y])
-        || !contains(frame.rect, [x.saturating_add(w - 1), y.saturating_add(h - 1)])
+        || !contains(frame.pixel_rect(), [x, y])
+        || !contains(frame.pixel_rect(), [x.saturating_add(w - 1), y.saturating_add(h - 1)])
         || width == 0
         || height == 0
         || width > w as usize
@@ -63,7 +63,7 @@ pub fn jpeg(frame: &RawDisplayFrame, rect: Rect, width: usize, height: usize, qu
     }
     let resized;
     let (pixels, pitch) = if (width, height) == (w as usize, h as usize) {
-        let start = 3 * ((y - frame.rect[1]) as usize * frame.width + (x - frame.rect[0]) as usize);
+        let start = 3 * (y as usize * frame.width + x as usize);
         (&frame.rgb[start..], frame.width * 3)
     } else {
         resized = resize(frame, rect, width, height);
@@ -85,7 +85,7 @@ pub fn jpeg(frame: &RawDisplayFrame, rect: Rect, width: usize, height: usize, qu
 }
 
 pub fn luma(frame: &RawDisplayFrame) -> Vec<u8> {
-    resize(frame, frame.rect, 80, 45)
+    resize(frame, frame.pixel_rect(), 80, 45)
         .as_chunks::<3>()
         .0
         .iter()
@@ -112,7 +112,7 @@ fn encode(f: &RawDisplayFrame) -> Result<Value, String> {
     let (w, h) = if f.width > 2000 { (1280., 540.) } else { (800., 450.) };
     let ratio = (w / f.width as f64).min(h / f.height as f64).min(1.0);
     let [w, h] = [f.width, f.height].map(|n| ((n as f64 * ratio).round() as usize).max(1));
-    let bytes = jpeg(f, f.rect, w, h, 80)?;
+    let bytes = jpeg(f, f.pixel_rect(), w, h, 80)?;
     Ok(json!({"op":"frame","display":f.slot(),"w":w,"h":h,"jpeg_b64":BASE64_STANDARD.encode(bytes)}))
 }
 
@@ -126,7 +126,7 @@ struct Pace {
 pub struct Frames {
     gap_ms: f64,
     slots: BTreeMap<u32, Pace>,
-    pub latest: BTreeMap<u32, RawDisplayFrame>,
+    pub latest: BTreeMap<u32, (RawDisplayFrame, Vec<VisibleWindow>)>,
 }
 
 impl Frames {
@@ -137,11 +137,11 @@ impl Frames {
             latest: BTreeMap::new(),
         }
     }
-    pub fn observe(&mut self, frame: RawDisplayFrame) {
+    pub fn observe(&mut self, frame: RawDisplayFrame, windows: &[VisibleWindow]) {
         let slot = self.slots.entry(frame.display_id).or_default();
         let sample = luma(&frame);
         slot.pending = changed(&slot.sent, &sample).then(|| (frame.clone(), sample));
-        self.latest.insert(frame.display_id, frame);
+        self.latest.insert(frame.display_id, (frame, windows.to_vec()));
     }
     pub fn expedite(&mut self) {
         for p in self.slots.values_mut() {
@@ -209,21 +209,43 @@ mod tests {
             })
             .unwrap()
         };
-        frames.observe(frame(1, 0));
+        frames.observe(frame(1, 0), &[]);
         assert!(flush(&mut frames, 0.));
-        frames.observe(frame(1, 60));
-        frames.observe(frame(2, 0));
+        frames.observe(frame(1, 60), &[]);
+        frames.observe(frame(2, 0), &[]);
         assert!(flush(&mut frames, 50.));
-        frames.observe(frame(1, 100));
+        frames.observe(frame(1, 100), &[]);
         assert!(!flush(&mut frames, 349.));
         assert!(flush(&mut frames, 350.));
-        frames.observe(frame(1, 0));
-        frames.observe(frame(1, 100));
+        frames.observe(frame(1, 0), &[]);
+        frames.observe(frame(1, 100), &[]);
         assert!(!flush(&mut frames, 700.));
         assert_eq!(sent.len(), 3);
         assert_eq!(sent[1]["display"], "lower");
         assert_eq!(sent[2], encode(&frame(1, 100)).unwrap());
     }
+    #[test]
+    fn scaled_omni_jpeg_and_luma_use_the_entire_physical_buffer() {
+        let mut f = frame(1, 0);
+        f.label = "primary".into();
+        f.rect = [200, 40, 1280, 720];
+        f.width = 2560;
+        f.height = 1440;
+        let mut data = vec![0; f.width * f.height * 3];
+        for row in data.chunks_exact_mut(f.width * 3) {
+            row[f.width * 3 / 2..].fill(255);
+        }
+        f.rgb = Arc::new(data);
+        let sample = luma(&f);
+        assert_eq!((sample[39], sample[40]), (0, 255));
+        let msg = encode(&f).unwrap();
+        assert_eq!(msg["display"], "primary");
+        let bytes = BASE64_STANDARD.decode(msg["jpeg_b64"].as_str().unwrap()).unwrap();
+        let image = turbojpeg::decompress(&bytes, PixelFormat::RGB).unwrap();
+        assert_eq!((image.width, image.height), (960, 540));
+        assert_eq!((image.pixels[0], *image.pixels.last().unwrap()), (0, 255));
+    }
+
     #[test]
     fn crop_with_pitch_at_bottom_right() {
         let f = frame(1, 100);

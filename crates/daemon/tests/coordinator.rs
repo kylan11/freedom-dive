@@ -63,6 +63,10 @@ struct Rig {
 }
 impl Rig {
     fn new(drive: bool) -> Self {
+        Self::configured(drive, |_| {})
+    }
+
+    fn configured(drive: bool, configure: impl FnOnce(&mut FakeDesktop)) -> Self {
         let log = Arc::new(Log::default());
         let out = log.clone();
         let locator = Arc::new(Locator::default());
@@ -79,18 +83,13 @@ impl Rig {
             {"display":2,"handle":"0xff0102","app":"kitty","title":"kitty","bounds":[55,50,45,50]}
         ]))
         .unwrap();
+        configure(&mut d);
         d.frames = d
             .displays
             .iter()
             .map(|s| {
-                RawDisplayFrame::new(
-                    s,
-                    &d.displays,
-                    vec![80; (s.width_pt * s.height_pt * 3) as usize],
-                    1,
-                    ts_ms(),
-                )
-                .unwrap()
+                let [width, height] = s.pixel_size();
+                RawDisplayFrame::new(s, &d.displays, vec![80; width * height * 3], 1, ts_ms()).unwrap()
             })
             .collect();
         let mut c = Coordinator::new(
@@ -133,6 +132,94 @@ impl Rig {
     }
 }
 #[test]
+fn primary_scaled_typing_uses_logical_points_and_never_switches_sides() {
+    let mut r = Rig::configured(true, |d| {
+        d.displays.remove(0);
+        d.displays[0].origin = [-100, -50];
+        d.displays[0].scale = 1.5;
+        d.state.visible_windows.remove(0);
+        for w in &mut d.state.visible_windows {
+            w.bounds[1] = 0;
+        }
+    });
+    assert_eq!(r.log.inputs("frame")[0]["display"], "primary");
+    assert_eq!(r.log.inputs("frame")[0]["w"], 150);
+    assert_eq!(
+        r.log.inputs("state")[0]["text"],
+        "[windows] primary: brave handle=0xb left xywh=0,0,45,50 (focused) | primary: kitty handle=0xff0102 right xywh=55,0,45,50"
+    );
+    r.at([20, 25]);
+    for (side, label) in [("right", "primary"), ("left", "upper"), ("left", "right")] {
+        r.c.command(&format!("Type sunset in the browser on the {side}"))
+            .unwrap();
+        r.act("type", Some(label), &["address bar", "sunset"]);
+    }
+    assert_eq!(r.log.events("rejected").len(), 3);
+    assert!(r.locator.calls.lock().unwrap().is_empty());
+    assert!(r.log.events("drive").is_empty());
+    r.c.command("Type sunset in the browser on the left").unwrap();
+    r.act("type", Some("primary"), &["address bar", "sunset"]);
+    assert_eq!(r.log.events("drive")[0]["planned"][0], "mouse_move -79.5 -24.5");
+    assert_eq!(r.log.events("drive")[1]["text"], "sunset");
+    assert_eq!(r.target()["handle"], "0xb");
+    assert_eq!(r.locator.calls.lock().unwrap()[0].1, Some([0, 0, 45, 50]));
+}
+
+#[test]
+fn horizontal_typing_cannot_override_the_users_monitor_or_invent_a_right_browser() {
+    let mut r = Rig::configured(true, |d| {
+        d.displays[0].origin = [-80, -5];
+        d.displays[0].height_pt = 60;
+        d.displays[0].scale = 1.25;
+        d.displays[1].scale = 2.;
+        d.state.visible_windows = serde_json::from_value(json!([
+            {"display":1,"handle":"0xa","app":"brave","bounds":[40,0,40,60],"focused":true},
+            {"display":1,"handle":"0xb","app":"kitty","bounds":[0,0,40,60]},
+            {"display":2,"handle":"0xc","app":"kitty","bounds":[80,5,100,50]}
+        ]))
+        .unwrap();
+    });
+    let frames = r.log.inputs("frame");
+    assert_eq!(
+        (frames[0]["display"].as_str(), frames[1]["display"].as_str()),
+        (Some("left"), Some("right"))
+    );
+    assert_eq!(
+        (frames[0]["w"].as_u64(), frames[1]["w"].as_u64()),
+        (Some(100), Some(200))
+    );
+    let request = "Type sunset into the address bar of the browser on the right";
+    r.at([60, 30]);
+    for label in ["left", "right", "lower"] {
+        r.c.command(request).unwrap();
+        r.act("type", Some(label), &["address bar", "sunset"]);
+    }
+    r.c.desktop.state.visible_windows[2].app = "firefox".into();
+    r.c.command(request).unwrap();
+    r.act("type", Some("left"), &["address bar", "sunset"]);
+    assert_eq!(r.log.events("rejected").len(), 4);
+    assert!(r.locator.calls.lock().unwrap().is_empty());
+    assert!(r.log.events("drive").is_empty());
+    r.at([105, 30]);
+    r.c.command(request).unwrap();
+    r.act("type", Some("right"), &["address bar", "sunset"]);
+    assert_eq!(r.log.events("drive")[0]["planned"][0], "mouse_move 25.5 25.5");
+    assert_eq!(r.target()["handle"], "0xc");
+    assert_eq!(r.locator.calls.lock().unwrap()[0].1, Some([80, 5, 100, 50]));
+}
+
+#[test]
+fn wrong_frame_label_is_rejected_before_encoding() {
+    let mut r = Rig::new(false);
+    let displays = &r.c.desktop.displays;
+    let mut frame = RawDisplayFrame::new(&displays[0], displays, vec![0; 80 * 50 * 3], 2, ts_ms()).unwrap();
+    frame.label = "primary".into();
+    r.c.desktop.frames.push(frame);
+    assert!(r.c.tick().unwrap_err().contains("display layout"));
+    assert_eq!(r.log.inputs("frame").len(), 2);
+}
+
+#[test]
 fn bare_and_display_keyboard_bind_to_the_expected_handle() {
     let mut r = Rig::new(true);
     for (op, key) in [
@@ -146,6 +233,7 @@ fn bare_and_display_keyboard_bind_to_the_expected_handle() {
     }
     r.act("press", Some("lower"), &["space"]);
     assert_eq!(r.target()["activate"], false);
+    r.c.command("Press space on the upper monitor").unwrap();
     r.act("press", Some("upper"), &["space"]);
     assert_eq!(r.target(), json!({"handle":"0xa","activate":true}));
     assert_eq!(r.log.events("drive").len(), 6);
@@ -508,7 +596,16 @@ fn active_stop_discards_a_late_grounding_result() {
     assert!(!r.c.busy());
     drop(answer);
     r.act("press", None, &["space"]);
-    assert_eq!(r.log.events("omni_result")[0]["error"], "cancelled");
+    let result = &r.log.events("omni_result")[0];
+    assert_eq!(result["cancelled"], true);
+    assert!(result["error"].is_null());
+    assert!(r.log.events("rejected").is_empty());
+    assert!(
+        r.log
+            .events("activity")
+            .iter()
+            .any(|e| e["data"]["interrupted"] == true)
+    );
     assert_eq!(r.log.events("drive").len(), 1);
     assert_eq!(r.log.inputs("note").len(), 1);
     assert_eq!(r.log.events("keyboard_target").len(), 1);
@@ -532,4 +629,327 @@ fn shell_continuations_and_recursive_drive_launches_are_blocked_before_click() {
     assert_eq!(r.log.events("rejected").len(), 5);
     r.act("type", None, &["The command freedom-dive --drive starts Drive."]);
     assert_eq!(r.log.events("drive").len(), 1);
+}
+
+#[test]
+fn window_swaps_block_every_pointer_verb_including_unnamed_hits() {
+    for (op, args, named) in [
+        ("click", vec!["Security tab in the browser on the left"], true),
+        ("click", vec!["Security tab"], false),
+        ("double_click", vec!["icon"], false),
+        ("right_click", vec!["menu"], false),
+        ("move", vec!["thumb"], false),
+        ("scroll", vec!["browser", "down"], true),
+        ("scroll", vec!["document", "up"], false),
+        ("type", vec!["address bar in the browser", "sunset"], true),
+    ] {
+        let mut r = Rig::new(true);
+        r.at([25, 65]);
+        r.begin(op, Some("lower"), &args);
+        let windows = &mut r.c.desktop.state.visible_windows;
+        (windows[1].bounds, windows[2].bounds) = (windows[2].bounds, windows[1].bounds);
+        r.settle();
+        let expected = if named {
+            "target window moved during grounding"
+        } else {
+            "window under target moved during grounding"
+        };
+        assert_eq!(r.log.events("rejected")[0]["error"], expected, "{op}");
+        assert!(r.log.events("drive").is_empty());
+    }
+}
+
+#[test]
+fn visual_point_must_match_the_windows_when_the_frame_arrived() {
+    let mut r = Rig::new(true);
+    r.at([25, 65]);
+    let windows = &mut r.c.desktop.state.visible_windows;
+    (windows[1].bounds, windows[2].bounds) = (windows[2].bounds, windows[1].bounds);
+    r.act("click", Some("lower"), &["Security tab"]);
+    assert_eq!(
+        r.log.events("rejected")[0]["error"],
+        "window under target moved during grounding"
+    );
+    assert!(r.log.events("drive").is_empty());
+}
+
+#[test]
+fn drag_checks_both_ends_before_posting_any_input() {
+    let request = "Drag from the browser on the left to the terminal on the right.";
+    for changed in [1, 2] {
+        let mut r = Rig::new(true);
+        r.c.command(request).unwrap();
+        r.begin("drag", Some("lower"), &["window 0xb", "window 0xff0102"]);
+        r.c.desktop.state.visible_windows[changed].handle = "0x99".into();
+        r.settle();
+        assert_eq!(
+            r.log.events("rejected")[0]["error"],
+            "target window moved during grounding"
+        );
+        assert!(r.log.events("drive").is_empty());
+    }
+    let mut r = Rig::new(true);
+    r.c.command(request).unwrap();
+    r.act("drag", Some("lower"), &["window 0xff0102", "window 0xb"]);
+    assert!(r.log.events("drive").is_empty());
+    r.c.command(request).unwrap();
+    r.act("drag", Some("lower"), &["window 0xb", "window 0xff0102"]);
+    assert_eq!(r.log.events("drive").len(), 1);
+}
+
+#[test]
+fn moved_overlapped_disappeared_or_new_windows_invalidate_a_point() {
+    for change in ["offset", "overlap", "gone", "gap", "duplicate"] {
+        let mut r = Rig::new(true);
+        r.at(if change == "gap" { [50, 70] } else { [25, 65] });
+        r.begin(
+            "click",
+            Some("lower"),
+            &[if change == "gap" { "icon" } else { "button in Brave" }],
+        );
+        let windows = &mut r.c.desktop.state.visible_windows;
+        match change {
+            "offset" => windows[1].bounds[0] += 1,
+            "overlap" | "gap" => windows[2].bounds = [20, 50, 60, 50],
+            "duplicate" => windows[2].handle = windows[1].handle.clone(),
+            _ => {
+                windows.remove(1);
+            }
+        }
+        r.settle();
+        assert!(r.log.events("drive").is_empty(), "{change}");
+        assert_eq!(r.log.events("rejected").len(), 1);
+    }
+}
+
+#[test]
+fn original_request_survives_shortening_and_blocks_missing_sides_and_impostors() {
+    let mut r = Rig::new(true);
+    r.at([25, 65]);
+    for (request, op, args) in [
+        (
+            "Type sunset into the address bar of the browser on the right.",
+            "type",
+            vec!["address bar", "sunset"],
+        ),
+        ("Click the browser on the right.", "click", vec!["Brave"]),
+        ("Scroll the browser on the right down.", "scroll", vec!["Brave", "down"]),
+        ("Press Enter in the terminal on the left.", "press", vec!["enter"]),
+        ("Click the browser on the upper monitor.", "click", vec!["Brave"]),
+    ] {
+        r.c.command(request).unwrap();
+        r.c.engine_event(json!({"event":"heard","text":"Brave","final":true}))
+            .unwrap();
+        r.act(op, Some("lower"), &args);
+    }
+    r.c.desktop.state.visible_windows.remove(2);
+    r.c.desktop.state.visible_windows[1].title = "Terminal Emulator Guide".into();
+    for args in [
+        vec!["Terminal Emulator Guide"],
+        vec!["terminal"],
+        vec!["sun"],
+        vec!["sunset"],
+        vec!["text field", "sunset"],
+    ] {
+        r.c.command("Type sunset into the terminal emulator.").unwrap();
+        r.act("type", (args.len() == 2).then_some("lower"), &args);
+    }
+    assert_eq!(r.log.events("rejected").len(), 10);
+    assert!(r.locator.calls.lock().unwrap().is_empty());
+    assert!(r.log.events("drive").is_empty());
+}
+
+#[test]
+fn an_absent_app_cannot_receive_input_and_only_a_requested_launcher_can_open() {
+    let mut r = Rig::new(true);
+    r.c.desktop.state.applications.push(Application {
+        id: "Mail.desktop".into(),
+        name: "Mail".into(),
+        ..Default::default()
+    });
+    r.at([25, 65]);
+    r.c.command("Type sunset into the search bar in Mail.").unwrap();
+    r.act("type", Some("lower"), &["search bar", "sunset"]);
+    r.c.command("Focus Freedom Dive.").unwrap();
+    r.act("focus", None, &["kitty"]);
+    assert!(r.log.events("drive").is_empty());
+    assert!(r.locator.calls.lock().unwrap().is_empty());
+    r.c.command("Open Mail.").unwrap();
+    r.act("focus", None, &["Mail"]);
+    assert_eq!(r.log.events("drive")[0]["target"], "Mail.desktop");
+}
+
+#[test]
+fn input_requires_its_own_original_turn() {
+    let mut r = Rig::new(true);
+    for source in ["media", "text"] {
+        if source == "text" {
+            r.c.engine_event(json!({"event":"heard","text":"Press Enter","final":true}))
+                .unwrap();
+        }
+        r.c.engine_event(json!({"event":"action","source":source,"op":"press","args":["enter"]}))
+            .unwrap();
+        r.settle();
+    }
+    assert!(r.log.events("drive").is_empty());
+    assert_eq!(r.log.events("rejected").len(), 2);
+}
+
+#[test]
+fn voice_constrains_grounding_without_consuming_the_next_typed_request() {
+    let mut r = Rig::new(true);
+    r.at([70, 65]);
+    r.c.command("Type sunset into the browser on the right").unwrap();
+    r.c.engine_event(json!({"event":"heard","text":"Click the address bar in the browser on the left","final":true}))
+        .unwrap();
+    r.c.engine_event(json!({"event":"action","source":"media","op":"click","display":"lower","args":["address bar"]}))
+        .unwrap();
+    r.begin("type", Some("lower"), &["address bar", "sunset"]);
+    r.settle();
+    assert_eq!(r.log.events("rejected").len(), 2);
+    assert_eq!(
+        *r.locator.calls.lock().unwrap(),
+        [("address bar".into(), Some([0, 50, 45, 50]))]
+    );
+    assert!(r.log.events("drive").is_empty());
+    r.at([25, 65]);
+    r.c.command("Type sunset into the address bar of the browser on the left")
+        .unwrap();
+    r.act("type", Some("lower"), &["address bar", "sunset"]);
+    assert_eq!(r.log.events("drive").len(), 2);
+    assert_eq!(r.target()["handle"], "0xb");
+}
+
+#[test]
+fn bare_keyboard_requests_do_not_activate_an_unfocused_window() {
+    let mut r = Rig::new(true);
+    r.at([70, 65]);
+    r.c.desktop.state.visible_windows[1].focused = false;
+    for count in [2, 1] {
+        if count == 1 {
+            r.c.desktop.state.visible_windows.remove(1);
+        }
+        r.c.command("Type the word sunset.").unwrap();
+        r.act("type", Some("lower"), &["terminal input field", "sunset"]);
+        assert_eq!(
+            r.log.events("rejected").last().unwrap()["error"],
+            "no focused window for bare typing"
+        );
+        for (request, key) in [("Press Ctrl+T.", "ctrl+t"), ("Press the Enter key.", "enter")] {
+            r.c.command(request).unwrap();
+            r.act("press", Some("lower"), &[key]);
+        }
+    }
+    assert_eq!(r.log.events("rejected").len(), 6);
+    assert_eq!(r.target(), json!({"handle":"0xff0102","activate":false}));
+    assert!(r.locator.calls.lock().unwrap().is_empty());
+    assert!(r.log.events("drive").is_empty());
+    r.c.command("Press Ctrl+T in the terminal").unwrap();
+    r.act("press", Some("lower"), &["ctrl+t"]);
+    assert_eq!(r.target()["activate"], true);
+    assert_eq!(r.log.events("drive").len(), 1);
+}
+
+#[test]
+fn bare_typing_ignores_invented_fields_and_rejects_focus_or_literal_substitution() {
+    let mut r = Rig::new(true);
+    r.at([70, 65]);
+    r.c.command("Type \"browser on the right\".").unwrap();
+    r.act("type", Some("lower"), &["text field", "browser on the right"]);
+    assert_eq!(r.target()["handle"], "0xb");
+    r.c.command("Type sunset").unwrap();
+    r.act("type", None, &["Terminal Emulator Guide"]);
+    r.c.command("Type sunset").unwrap();
+    r.c.desktop.state.visible_windows[1].focused = false;
+    r.c.desktop.state.visible_windows[2].focused = true;
+    r.act("type", Some("lower"), &["text field", "sunset"]);
+    assert_eq!(r.log.events("drive").len(), 1);
+    assert_eq!(r.log.events("rejected").len(), 2);
+    assert!(r.locator.calls.lock().unwrap().is_empty());
+}
+
+#[test]
+fn scroll_never_widens_an_unresolved_window_to_the_display() {
+    let mut r = Rig::new(true);
+    r.at([70, 65]);
+    for target in [
+        "browser on the right",
+        "Old title - YouTube - Brave",
+        "window 0xdead",
+        "Firefox",
+    ] {
+        r.act("scroll", Some("lower"), &[target, "down"]);
+    }
+    r.c.engine_event(json!({"event":"heard","text":"scroll down","final":true}))
+        .unwrap();
+    r.act("scroll", Some("lower"), &["LinkedIn profile", "down"]);
+    assert_eq!(r.log.events("rejected").len(), 5);
+    assert!(r.locator.calls.lock().unwrap().is_empty());
+    assert!(r.log.events("drive").is_empty());
+}
+
+#[test]
+fn typed_idle_is_reported_once_and_voice_idle_is_silent() {
+    let mut r = Rig::new(true);
+    r.c.command("Close the absent LibreOffice window.").unwrap();
+    r.c.engine_event(json!({"event":"action","op":"idle","source":"media"}))
+        .unwrap();
+    assert!(r.log.events("rejected").is_empty());
+    r.act("idle", None, &[]);
+    let n = r.log.0.lock().unwrap().len();
+    r.act("idle", None, &[]);
+    assert_eq!(r.log.0.lock().unwrap().len(), n);
+    assert_eq!(r.log.events("rejected")[0]["error"], "No matching action for request");
+    r.c.command("Type a word").unwrap();
+    r.c.command("/stop").unwrap();
+    r.act("idle", None, &[]);
+    assert_eq!(r.log.events("rejected").len(), 1);
+}
+
+#[test]
+fn spoken_cancel_is_an_interruption_without_a_failure() {
+    let mut r = Rig::new(true);
+    r.act("close", None, &["kitty"]);
+    r.act("cancel", None, &[]);
+    let result = &r.log.events("omni_result")[0];
+    assert_eq!(result["cancelled"], true);
+    assert!(result["error"].is_null());
+    assert!(r.log.events("rejected").is_empty());
+    assert_eq!(r.log.events("activity").last().unwrap()["data"]["interrupted"], true);
+}
+
+#[test]
+fn self_launch_requests_are_blocked_across_all_verbs() {
+    let mut r = Rig::new(true);
+    r.at([25, 65]);
+    for request in [
+        "Open Freedom Dive.",
+        "Launch freedom-dive.desktop.",
+        "Apri Freedom Dive!",
+    ] {
+        r.c.command(request).unwrap();
+        r.act("click", Some("lower"), &["Brave browser icon in the taskbar"]);
+    }
+    assert_eq!(r.log.events("rejected").len(), 3);
+    assert!(r.locator.calls.lock().unwrap().is_empty());
+    assert!(r.log.events("drive").is_empty());
+}
+
+#[test]
+fn focus_keeps_display_qualifier_and_scroll_accepts_window_content() {
+    let mut r = Rig::new(true);
+    r.c.desktop.state.visible_windows[0].app = "brave-browser".into();
+    r.c.desktop.state.visible_windows[0].title = "Upper Brave".into();
+    r.c.command("Focus the window on the upper monitor.").unwrap();
+    r.act("focus", None, &["Brave"]);
+    assert_eq!(r.log.events("drive").last().unwrap()["target"], "window 0xa");
+
+    r.c.command("Focus the browser.").unwrap();
+    r.act("focus", None, &["Brave"]);
+    assert_eq!(r.log.events("rejected").len(), 1);
+
+    r.c.command("Scroll down in the browser on the left.").unwrap();
+    r.act("scroll", Some("lower"), &["browser content", "down"]);
+    assert_eq!(r.log.events("drive").len(), 2);
+    assert!(r.locator.calls.lock().unwrap().is_empty());
 }

@@ -41,6 +41,12 @@ LiveStatus {
         if (answer(true) !== "/approve c1\n" || answer(true)) return Qt.exit(8)
         receive({event: "confirmation", request: {confirm_id: "c2"}})
         if (answer(false) !== "/deny c2\n" || confirmation) return Qt.exit(9)
+        receive({event: "rejected", error: "No matching action for request"})
+        if (rejection !== "No matching action for request") return Qt.exit(19)
+        receive({event: "activity", data: {who: "agent", active: false, interrupted: true}})
+        if (busy || rejection !== "" || lastAction !== "Stopped") return Qt.exit(20)
+        receive({event: "omni_result", ok: false, cancelled: true, call: "close(kitty)"})
+        if (rejection !== "" || lastAction !== "Stopped") return Qt.exit(21)
         Qt.exit(0)
     }
 }

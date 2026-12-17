@@ -108,7 +108,7 @@ fn launch() -> Result<(), String> {
         desktop,
         options,
         Source::PipeWire(source),
-        Events::stdout(json && !worker),
+        Events::stdout(json && !worker, interrupts.stop.clone())?,
         interrupts.clone(),
         |s| Ok(Input::Command(s.to_owned())),
         |_, _| Err("unexpected replay record".into()),

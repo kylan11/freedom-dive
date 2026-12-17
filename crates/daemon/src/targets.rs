@@ -51,14 +51,32 @@ fn strip(s: &str) -> &str {
 }
 
 static SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:(?:on|in)(?: the)? (upper|lower|top|bottom) (?:monitor|display|screen)|sul(?:lo)? (?:monitor|schermo) (superiore|inferiore)|(upper|lower)(?: (?:monitor|display|screen))?)$").unwrap()
+    Regex::new(r"\b(?:(?:(?:on|in)(?: the)? )?(upper|lower|top|bottom|left|right|primary|main) (?:monitor|display|screen)|sul(?:lo)? (?:monitor|schermo) (superiore|inferiore)|(upper|lower|primary))$").unwrap()
 });
 static PREFIX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:(?:(?:on|in)(?: the)? )?(upper|lower)(?: (?:monitor|display|screen))?|(top|bottom) (?:monitor|display|screen)|(?:sul(?:lo)? )?(?:monitor|schermo) (superiore|inferiore))(?: |$)").unwrap()
+    Regex::new(r"^(?:(?:(?:on|in)(?: the)? )?(?:(upper|lower|primary)(?: (?:monitor|display|screen))?|(top|bottom|left|right|main) (?:monitor|display|screen))|(?:sul(?:lo)? )?(?:monitor|schermo) (superiore|inferiore))(?: |$)").unwrap()
 });
-static CLAUSE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:in|of)\s+(?:the\s+)?").unwrap());
+static CLAUSE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:in|into|of)\s+(?:the\s+)?").unwrap());
 static TRAILING: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\bon\s+(?:the\s+)?(left|right|top|bottom)$").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:on|at)\s+(?:the\s+)?(left|right|top|bottom)$").unwrap());
+static DICTATE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)\b(?:type|write|scrivi|digita)\s+(?:the (?:word|text|phrase) |la parola )?["'“‘]?"#).unwrap()
+});
+
+pub(crate) fn typing_context(request: &str, text: &str) -> Result<String, String> {
+    // The literal cannot authorize a window, and a window name cannot replace the literal.
+    let start = match DICTATE.find(request) {
+        Some(m) => m.end(),
+        None => request.find(text).ok_or("text does not match request")?,
+    };
+    let after = request[start..]
+        .strip_prefix(text)
+        .ok_or("text does not match request")?;
+    if after.starts_with(char::is_alphanumeric) {
+        return Err("text does not match request".into());
+    }
+    Ok(format!("{} {after}", &request[..start]))
+}
 
 pub fn is_handle(s: &str) -> bool {
     let hex = s
@@ -109,18 +127,119 @@ pub fn window_clause(desc: &str) -> Option<&str> {
         let lower = s.to_lowercase();
         if is_handle(&lower)
             || lower.split_whitespace().any(known)
-            || norm(&lower).split_whitespace().any(|t| {
-                known(t) || SIDES.contains(&t) || matches!(t, "window" | "monitor" | "display" | "screen" | "schermo")
-            })
+            || norm(&lower)
+                .split_whitespace()
+                .any(|t| known(t) || matches!(t, "window" | "monitor" | "display" | "screen" | "schermo"))
+            || SIDES.contains(&lower.as_str())
+            || TRAILING.is_match(s)
         {
             return Some(s);
         }
     }
+    let first = desc.split_whitespace().next()?;
+    let lower = desc.to_lowercase();
+    if lower.split_whitespace().any(known)
+        && (TRAILING.is_match(desc)
+            || SIDES.contains(&first.to_lowercase().as_str())
+            || lower.contains(" - ")
+            || SUFFIX.is_match(&lower)
+            || PREFIX.is_match(&lower))
+    {
+        return Some(desc);
+    }
     if let Some(m) = TRAILING.captures(desc) {
         return m.get(1).map(|s| s.as_str());
     }
-    let first = desc.split_whitespace().next()?;
     known(&first.to_lowercase()).then_some(first)
+}
+
+pub(crate) fn self_app(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    matches!(
+        lower.strip_suffix(".desktop").unwrap_or(&lower),
+        "freedom-dive" | "freefall-live" | "freedom dive" | "freefall live"
+    )
+}
+
+pub(crate) fn self_launch_request(text: &str) -> bool {
+    let trimmed = text.trim();
+    let Some((verb, rest)) = trimmed.split_once(char::is_whitespace) else {
+        return false;
+    };
+    let verb = verb.trim_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase();
+    if !matches!(
+        verb.as_str(),
+        "open" | "launch" | "start" | "run" | "focus" | "apri" | "avvia" | "lancia"
+    ) {
+        return false;
+    }
+    let mut target = rest
+        .trim()
+        .trim_matches(|c: char| matches!(c, '.' | ',' | '!' | '?' | '"' | '\'' | '`'))
+        .trim()
+        .to_ascii_lowercase();
+    for prefix in ["the ", "app ", "application ", "l'", "il ", "la "] {
+        if let Some(stripped) = target.strip_prefix(prefix) {
+            target = stripped.trim().to_string();
+        }
+    }
+    for suffix in [" app", " application", " window"] {
+        if let Some(stripped) = target.strip_suffix(suffix) {
+            target = stripped.trim().to_string();
+        }
+    }
+    self_app(&target)
+}
+
+pub(crate) fn scroll_window_clause(desc: &str) -> Option<&str> {
+    let clause = window_clause(desc)?;
+    let lower_desc = desc.to_ascii_lowercase();
+    let lower_clause = clause.to_ascii_lowercase();
+    if lower_desc == lower_clause {
+        return Some(clause);
+    }
+    let remainder = lower_desc.replacen(&lower_clause, "", 1);
+    let generic = remainder.split_whitespace().all(|w| {
+        matches!(
+            w.trim_matches(|c: char| !c.is_alphanumeric()),
+            "" | "content"
+                | "contents"
+                | "area"
+                | "pane"
+                | "page"
+                | "view"
+                | "window"
+                | "body"
+                | "document"
+                | "screen"
+                | "panel"
+                | "the"
+                | "in"
+                | "on"
+                | "of"
+        )
+    });
+    generic.then_some(clause)
+}
+
+#[derive(Default)]
+pub(crate) struct Intent<'a> {
+    pub window: Option<&'a VisibleWindow>,
+    pub display: Option<&'static str>,
+    pub field: bool,
+}
+
+impl Intent<'_> {
+    pub fn targeted(&self) -> bool {
+        self.window.is_some() || self.display.is_some()
+    }
+
+    pub fn check(&self, w: &VisibleWindow) -> Result<(), String> {
+        if self.window.is_some_and(|expected| expected.handle != w.handle) {
+            return Err("action does not match requested window".into());
+        }
+        Ok(())
+    }
 }
 
 pub fn sides(w: &VisibleWindow, windows: &[VisibleWindow]) -> Vec<&'static str> {
@@ -177,6 +296,85 @@ pub struct Windows<'a> {
     pub displays: &'a [DisplayInfo],
 }
 impl<'a> Windows<'a> {
+    fn has_slot(&self, slot: &str) -> bool {
+        self.displays.iter().any(|d| d.slot(self.displays) == slot)
+    }
+
+    pub(crate) fn intent(&self, request: &str, slot: Option<&str>) -> Result<Intent<'a>, String> {
+        let lower = strip(request).to_lowercase();
+        let words: Vec<_> = lower
+            .split_whitespace()
+            .map(|s| s.trim_matches(|c: char| !c.is_alphanumeric()))
+            .collect();
+        let mut intent = Intent::default();
+        let mut apps = Vec::new();
+        let mut side = None;
+        for (i, &word) in words.iter().enumerate() {
+            let next = words.get(i + 1).copied().unwrap_or_default();
+            let prev = words[..i].last().copied().unwrap_or_default();
+            let monitor = matches!(next, "screen" | "display" | "monitor");
+            let display = match word {
+                "upper" | "superiore" => Some("upper"),
+                "lower" | "inferiore" => Some("lower"),
+                "top" if monitor => Some("upper"),
+                "bottom" if monitor => Some("lower"),
+                "left" if monitor => Some("left"),
+                "right" if monitor => Some("right"),
+                "primary" | "main" if monitor => Some("primary"),
+                _ => None,
+            };
+            if let Some(d) = display {
+                if !self.has_slot(d) || slot.is_some_and(|s| s != d) || intent.display.is_some_and(|s| s != d) {
+                    return Err("action does not match requested display".into());
+                }
+                intent.display = Some(d);
+            } else if let Some(direction) = SIDES.into_iter().find(|s| *s == word)
+                && (matches!(prev, "on" | "at")
+                    || (prev == "the" && i >= 2 && matches!(words[i - 2], "on" | "at"))
+                    || known(next)
+                    || next == "window")
+            {
+                side = Some(direction);
+            } else if matches!(word, "sinistra" | "destra") {
+                side = Some(if word == "sinistra" { "left" } else { "right" });
+            } else if word == "terminale" {
+                apps.push("terminal");
+            } else if known(word)
+                || is_handle(word)
+                || self.state.visible_windows.iter().any(|w| {
+                    !word.is_empty() && (w.app.eq_ignore_ascii_case(word) || w.class.eq_ignore_ascii_case(word))
+                })
+            {
+                apps.push(word);
+            } else if !word.is_empty()
+                && (next == "window"
+                    || matches!(prev, "in" | "into" | "of")
+                    || (prev == "the" && i >= 2 && matches!(words[i - 2], "in" | "into" | "of")))
+                && self.state.applications.iter().any(|app| {
+                    app.name.eq_ignore_ascii_case(word)
+                        || app.class.eq_ignore_ascii_case(word)
+                        || app.id.trim_end_matches(".desktop").eq_ignore_ascii_case(word)
+                })
+            {
+                return Err(format!("No visible window matches {word:?}"));
+            }
+            intent.field |= matches!(word, "field" | "box" | "input" | "bar" | "campo" | "barra");
+        }
+        if apps.is_empty() && intent.display.is_none() && side.is_some_and(|s| self.has_slot(s)) {
+            if slot.is_some() && slot != side {
+                return Err("action does not match requested display".into());
+            }
+            intent.display = side;
+        } else if let Some(side) = side {
+            apps.push(side);
+        }
+        if !apps.is_empty() {
+            intent.window =
+                Some(self.resolve_target(&apps.join(" "), slot.or(intent.display), intent.display.is_some())?);
+        }
+        Ok(intent)
+    }
+
     fn slot(&self, w: &VisibleWindow) -> Option<&'static str> {
         self.displays
             .iter()
@@ -202,15 +400,25 @@ impl<'a> Windows<'a> {
         unique(v.into_iter().filter(|w| !focused || w.focused), slot)
     }
     pub fn visible_target(&self, target: &str, slot: Option<&str>) -> Result<&'a VisibleWindow, MatchError> {
+        self.resolve_target(target, slot, false)
+    }
+
+    fn resolve_target(
+        &self,
+        target: &str,
+        slot: Option<&str>,
+        mut qualified: bool,
+    ) -> Result<&'a VisibleWindow, MatchError> {
         let mut v = self.candidates(slot);
         let clean = target.to_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
         let mut q = strip(&clean);
-        let mut qualified = false;
         for pattern in [&*SUFFIX, &*PREFIX] {
             if let Some(m) = pattern.captures(q) {
                 let label = match m.iter().skip(1).flatten().next().unwrap().as_str() {
                     "upper" | "top" | "superiore" => "upper",
-                    _ => "lower",
+                    "lower" | "bottom" | "inferiore" => "lower",
+                    "main" => "primary",
+                    name => name,
                 };
                 v.retain(|w| self.slot(w) == Some(label));
                 let span = m.get(0).unwrap();
@@ -237,10 +445,10 @@ impl<'a> Windows<'a> {
             Some(words.remove(0))
         } else if words.last().is_some_and(|t| SIDES.contains(t)) {
             let side = words.pop();
-            if words.ends_with(&["on", "the"]) {
-                words.truncate(words.len() - 2)
-            } else if words.last() == Some(&"on") {
-                words.pop();
+            match words.as_slice() {
+                [.., "on" | "at", "the"] => words.truncate(words.len() - 2),
+                [.., "on" | "at"] => words.truncate(words.len() - 1),
+                _ => {}
             }
             side
         } else {
@@ -249,22 +457,59 @@ impl<'a> Windows<'a> {
         let wanted = words.join(" ");
         q = wanted.strip_prefix("the ").unwrap_or(&wanted);
         q = q.strip_suffix(" window").unwrap_or(q).trim();
-        if let Some(side) = side {
-            v.retain(|w| sides(w, &self.state.visible_windows).contains(&side));
-            if q.is_empty() {
-                return unique(v.into_iter(), target);
+        let matches = |w: &&VisibleWindow| match q {
+            "" => side.is_some(),
+            "focused" | "current" => w.focused,
+            _ => matches_name(w, q),
+        };
+        if let Some(side) = side.filter(|s| !qualified && self.has_slot(s)) {
+            // Resolve the user's direction before applying the model's choice of monitor.
+            v = self.state.visible_windows.iter().filter(matches).collect();
+            if v.iter().any(|w| self.slot(w) == Some(side)) {
+                v.retain(|w| self.slot(w) == Some(side));
+            } else if v.len() < 2 {
+                return Err(MatchError::Missing(target.into()));
+            }
+            if v.len() > 1 {
+                v.retain(|w| self.window_sides(w).contains(&side));
+            }
+            v.retain(|w| slot.is_none() || self.slot(w) == slot);
+        } else {
+            v.retain(matches);
+            if let Some(side) = side {
+                v.retain(|w| self.window_sides(w).contains(&side));
             }
         }
-        unique(
-            v.into_iter().filter(|w| {
-                if matches!(q, "focused" | "current") {
-                    w.focused
-                } else {
-                    matches_name(w, q)
-                }
-            }),
-            target,
-        )
+        unique(v.into_iter(), target)
+    }
+
+    fn window_sides(&self, w: &VisibleWindow) -> Vec<&'static str> {
+        let peers = &self.state.visible_windows;
+        if self.has_slot("upper") || peers.iter().filter(|v| v.display == w.display).count() != 1 {
+            return sides(w, peers);
+        }
+        let Some(display) = self.displays.iter().find(|d| d.id == w.display) else {
+            return vec![];
+        };
+        let rect = display.rect(self.displays);
+        let [x, y, width, height] = w.bounds;
+        if width <= 0
+            || height <= 0
+            || !contains(rect, [x, y])
+            || !contains(rect, [x.saturating_add(width - 1), y.saturating_add(height - 1)])
+        {
+            return vec![];
+        }
+        let mut result = vec![];
+        for (i, lo, hi) in [(0, "left", "right"), (1, "top", "bottom")] {
+            let start = w.bounds[i] - rect[i];
+            if 2 * (start + w.bounds[i + 2]) <= rect[i + 2] {
+                result.push(lo);
+            } else if 2 * start >= rect[i + 2] {
+                result.push(hi);
+            }
+        }
+        result
     }
     pub fn target_window(&self, desc: &str, slot: &str, strict: bool) -> Result<Option<&'a VisibleWindow>, MatchError> {
         let Some(q) = window_clause(desc) else { return Ok(None) };
@@ -274,7 +519,13 @@ impl<'a> Windows<'a> {
         }
     }
     pub fn focus(&self, target: &str) -> Result<String, MatchError> {
+        self.focus_on(target, None)
+    }
+    pub fn focus_on(&self, target: &str, slot: Option<&str>) -> Result<String, MatchError> {
         let q = strip(target).to_lowercase();
+        if self_app(&q) {
+            return Err(MatchError::Missing(target.into()));
+        }
         if let Some(name) = q.strip_prefix("workspace ") {
             let space = self.state.workspaces.iter().find(|w| w.name.to_lowercase() == name);
             return Ok(format!(
@@ -282,10 +533,15 @@ impl<'a> Windows<'a> {
                 space.map_or_else(|| strip(target).split_once(' ').unwrap().1, |s| &s.name)
             ));
         }
-        if matches!(q.as_str(), "upper" | "lower") {
+        if self.has_slot(&q) {
             return Ok(format!("window {}", self.monitor_window(&q)?.handle));
         }
-        match self.visible_target(target, None) {
+        if let Some(s) = slot
+            && matches!(q.as_str(), "window" | "monitor" | "display" | "screen" | "schermo")
+        {
+            return Ok(format!("window {}", self.monitor_window(s)?.handle));
+        }
+        match self.visible_target(target, slot) {
             Ok(w) => return Ok(format!("window {}", w.handle)),
             Err(e @ MatchError::Ambiguous(_)) => return Err(e),
             Err(e)
@@ -321,7 +577,8 @@ impl<'a> Windows<'a> {
                 return Ok(format!("window {handle}"));
             }
         }
-        for app in &self.state.applications {
+        let launchable = self.state.applications.iter().filter(|a| !self_app(&a.id));
+        for app in launchable.clone() {
             if [&app.id, &app.name, &app.class]
                 .into_iter()
                 .chain(&app.defaults)
@@ -330,7 +587,7 @@ impl<'a> Windows<'a> {
                 return Ok(app.id.clone());
             }
         }
-        let mut apps = self.state.applications.iter().filter(|a| {
+        let mut apps = launchable.filter(|a| {
             q.len() >= 2
                 && [&a.id, &a.name, &a.class, &a.generic]
                     .iter()
@@ -358,7 +615,7 @@ impl<'a> Windows<'a> {
                 _ => app,
             };
             let mut fields = vec![format!("{slot}: {label}"), format!("handle={}", w.handle)];
-            fields.extend(sides(w, &self.state.visible_windows).into_iter().map(str::to_owned));
+            fields.extend(self.window_sides(w).into_iter().map(str::to_owned));
             let [x, y, width, height] = w.bounds;
             if width > 0 && height > 0 {
                 fields.push(format!("xywh={x},{y},{width},{height}"))

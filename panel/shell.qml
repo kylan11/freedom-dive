@@ -20,6 +20,7 @@ ShellRoot {
     readonly property color ink: "#eef4ff"
     readonly property color muted: "#a6afbf"
     readonly property color accent: "#68e4ca"
+    readonly property bool symbolFont: Qt.fontFamilies().indexOf("Material Symbols Rounded") >= 0
 
     function submit(text: string): void {
         if (!text.trim() || !status.ready) return;
@@ -92,25 +93,31 @@ ShellRoot {
             color: button.down ? "#465062" : button.hovered ? "#333b4a" : "transparent"
         }
         contentItem: Text {
-            text: button.symbol
+            text: root.symbolFont ? button.symbol : ""
             color: button.tint
             opacity: button.enabled ? 1 : .35
             horizontalAlignment: Text.AlignHCenter
             verticalAlignment: Text.AlignVCenter
             font.family: "Material Symbols Rounded"
             font.pixelSize: 21
+            VectorIcon {
+                anchors.centerIn: parent
+                visible: !root.symbolFont
+                symbol: button.symbol
+                tint: button.tint
+            }
         }
     }
 
-    PanelWindow {
+    WlrLayershell {
         id: panel
         screen: Quickshell.screens.reduce((a, b) => a.width > b.width ? a : b)
         color: "transparent"
         anchors.bottom: true
-        WlrLayershell.namespace: "freedom-dive"
-        WlrLayershell.layer: WlrLayer.Overlay
-        WlrLayershell.exclusionMode: ExclusionMode.Ignore
-        WlrLayershell.keyboardFocus: root.editing ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
+        namespace: "freedom-dive"
+        layer: WlrLayer.Overlay
+        exclusionMode: ExclusionMode.Ignore
+        keyboardFocus: root.editing ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
         implicitWidth: root.editing || response.visible || rejection.visible || prompt.visible || status.lastAction || status.heard ? 480 : 336
         implicitHeight: content.implicitHeight + 24
 

@@ -42,6 +42,14 @@ fn control(line: &str) -> bool {
     matches!(line.trim(), "/stop" | "/mic on" | "/mic off")
 }
 
+fn stdin_closed(panel: bool, reader: &Interrupts, send: &mpsc::Sender<Message>) {
+    if panel {
+        reader.stop.store(true, Ordering::Release);
+    } else {
+        let _ = send.send(Message::Eof);
+    }
+}
+
 pub enum Source {
     PipeWire(Option<String>),
     Replay,
@@ -60,6 +68,7 @@ pub fn run<D: DesktopBackend>(
     options.gap_s = config.gap_s;
     options.chunk_ms = config.chunk_ms;
     let (tx, rx) = mpsc::channel();
+    let panel = std::env::var("FREEDOM_DIVE_PANEL").as_deref() == Ok("1");
     let (send, reader) = (tx.clone(), interrupts.clone());
     thread::spawn(move || {
         for line in io::stdin().lock().lines().map_while(Result::ok) {
@@ -77,15 +86,20 @@ pub fn run<D: DesktopBackend>(
                 return;
             }
         }
-        let _ = send.send(Message::Eof);
+        stdin_closed(panel, &reader, &send);
     });
     let (send, reader) = (tx.clone(), interrupts.clone());
-    let engine = Arc::new(OmniEngine::start(&config, interrupts.stop.clone(), move |v| {
-        if v["event"] == "action" && v["op"] == "cancel" {
-            reader.request()
-        }
-        let _ = send.send(Message::Engine(v));
-    })?);
+    let engine = Arc::new(OmniEngine::start(
+        &config,
+        &desktop.displays(),
+        interrupts.stop.clone(),
+        move |v| {
+            if v["event"] == "action" && v["op"] == "cancel" {
+                reader.request()
+            }
+            let _ = send.send(Message::Engine(v));
+        },
+    )?);
     let mut server = LocalVLMGrounder::start(&config, interrupts.stop.clone())?;
     let mut c = Coordinator::new(
         desktop,
@@ -173,4 +187,21 @@ pub fn run<D: DesktopBackend>(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panel_eof_stops_immediately_while_cli_can_continue_listening() {
+        let (tx, rx) = mpsc::channel();
+        let interrupts = Interrupts::default();
+        stdin_closed(false, &interrupts, &tx);
+        assert!(matches!(rx.try_recv(), Ok(Message::Eof)));
+        assert!(!interrupts.cancelled());
+        stdin_closed(true, &interrupts, &tx);
+        assert!(interrupts.cancelled());
+        assert!(rx.try_recv().is_err());
+    }
 }

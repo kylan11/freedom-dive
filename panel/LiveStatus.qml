@@ -47,6 +47,7 @@ QtObject {
             if (data.data.who === "agent") {
                 busy = data.data.active;
                 if (data.data.interrupted) {
+                    rejection = "";
                     heard = false;
                     lastAction = "Stopped";
                 }
@@ -63,7 +64,10 @@ QtObject {
             break;
         case "omni_result":
             if (!listening) heard = false;
-            if (data.ok) {
+            if (data.cancelled) {
+                rejection = "";
+                lastAction = "Stopped";
+            } else if (data.ok) {
                 rejection = "";
                 lastAction = (drive ? "Done · " : "Preview · ") + data.call;
             } else {

@@ -25,20 +25,62 @@ pub fn close_label(w: &VisibleWindow) -> String {
     format!("Close {name} on display {} ({})?", w.display, w.handle)
 }
 
-pub fn hit(state: &DesktopState, p: Point, expected: Option<&str>) -> Result<KeyboardTarget, String> {
-    let mut hits = state.visible_windows.iter().filter(|w| contains(w.bounds, p));
-    let err = "click did not land inside a unique visible window; refusing to type";
-    let w = hits.next().ok_or(err)?;
-    if hits.next().is_some() || w.handle.is_empty() {
-        return Err(err.into());
+pub(crate) struct PointerTarget {
+    pub point: Point,
+    window: Option<(String, u32, Rect)>,
+    named: bool,
+}
+
+fn occupant(windows: &[VisibleWindow], p: Point) -> Result<Option<&VisibleWindow>, &'static str> {
+    let mut hits = windows.iter().filter(|w| contains(w.bounds, p));
+    let Some(w) = hits.next() else { return Ok(None) };
+    if w.handle.is_empty() || hits.next().is_some() || windows.iter().filter(|v| v.handle == w.handle).count() != 1 {
+        return Err("ambiguous window under target");
     }
-    if expected.is_some_and(|id| id != w.handle) {
-        return Err("click landed outside target window; refusing to type".into());
+    Ok(Some(w))
+}
+
+impl PointerTarget {
+    pub fn capture(
+        state: &DesktopState,
+        point: Point,
+        display: u32,
+        named: Option<&VisibleWindow>,
+    ) -> Result<Self, String> {
+        let hit = occupant(&state.visible_windows, point)?;
+        if hit.is_some_and(|w| w.display != display) || named.is_some_and(|w| Some(w) != hit) {
+            return Err("point outside target window".into());
+        }
+        Ok(Self {
+            point,
+            window: hit.map(|w| (w.handle.clone(), w.display, w.bounds)),
+            named: named.is_some(),
+        })
     }
-    Ok(KeyboardTarget {
-        handle: w.handle.clone(),
-        activate: false,
-    })
+
+    pub fn keyboard(&self) -> Result<KeyboardTarget, String> {
+        let (handle, ..) = self
+            .window
+            .as_ref()
+            .ok_or("click outside visible windows; refusing to type")?;
+        Ok(KeyboardTarget {
+            handle: handle.clone(),
+            activate: false,
+        })
+    }
+
+    pub fn recheck(&self, windows: &[VisibleWindow]) -> Result<(), String> {
+        let error = if self.named {
+            "target window moved during grounding"
+        } else {
+            "window under target moved during grounding"
+        };
+        let hit = occupant(windows, self.point).map_err(|_| error)?;
+        if hit.map(|w| (&w.handle, w.display, w.bounds)) != self.window.as_ref().map(|(h, d, b)| (h, *d, *b)) {
+            return Err(error.into());
+        }
+        Ok(())
+    }
 }
 
 pub fn check(cmd: &Line, keyboard: Option<&KeyboardTarget>, state: &DesktopState) -> Result<Option<String>, String> {
