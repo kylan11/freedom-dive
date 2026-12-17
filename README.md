@@ -228,4 +228,5 @@ The daemon also honors equivalent `FREEFALL_` environment variables and checks `
 
 ## License
 
-[MIT](LICENSE). Copyright 2026 Francesco Lauritano. Includes code from Freefall, copyright 2026 Freefall contributors, under the MIT license.
+[MIT](LICENSE).
+Includes code from Freefall, copyright 2026 Freefall contributors, under the MIT license.
