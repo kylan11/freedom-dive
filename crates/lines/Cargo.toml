@@ -1,0 +1,16 @@
+[package]
+name = "freedom-dive-lines"
+description = "Command grammar and event planning for Freedom Dive"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+freedom-dive-pycompat.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+# The fixture's floats must parse to the exact doubles Python wrote.
+serde_json = { workspace = true, features = ["float_roundtrip"] }

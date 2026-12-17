@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=Freedom Dive
+Comment=Drive the Hyprland desktop by voice with local AI
+Exec=freedom-dive --panel --drive --mic
+Icon=audio-input-microphone
+Terminal=false
+Categories=Utility;Accessibility;
+Actions=Preview;
+
+[Desktop Action Preview]
+Name=Freedom Dive (Preview Only)
+Exec=freedom-dive --panel --mic
+

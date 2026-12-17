@@ -1,0 +1,41 @@
+[workspace]
+resolver = "3"
+members = ["crates/daemon", "crates/pycompat", "crates/gate", "crates/lines"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+freedom-dive-gate = { path = "crates/gate" }
+freedom-dive-pycompat = { path = "crates/pycompat" }
+freedom-dive-lines = { path = "crates/lines" }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+regex = { version = "=1.13.2", default-features = false, features = ["std", "unicode", "perf"] }
+fancy-regex = { version = "=0.20.2", default-features = false, features = ["std", "unicode", "perf"] }
+wayland-client = "=0.31.15"
+wayland-protocols-wlr = { version = "=0.3.12", features = ["client"] }
+wayland-protocols-misc = { version = "=0.3.12", features = ["client"] }
+memmap2 = "=0.9.12"
+tempfile = "=3.27.0"
+turbojpeg = { version = "=1.6.0", default-features = false, features = ["pkg-config"] }
+gio = "=0.21.5"
+signal-hook = "=0.4.6"
+libc = "=0.2.191"
+base64 = "=0.23.1"
+
+[profile.release]
+strip = true
+
+[profile.dev.package.fancy-regex]
+opt-level = 3
+
+[profile.dev.package.regex-automata]
+opt-level = 3
+
+[profile.dev.package.regex-syntax]
+opt-level = 3

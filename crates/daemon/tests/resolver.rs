@@ -1,0 +1,236 @@
+#[path = "../examples/support/mod.rs"]
+mod support;
+use freedom_dive::{
+    events::Events,
+    targets::{MatchError, Windows, sides, window_clause},
+    types::*,
+};
+use serde_json::json;
+use support::FakeDesktop;
+
+fn desktop() -> FakeDesktop {
+    let mut d = FakeDesktop::new(Events::new(false, |_| {}));
+    d.state=serde_json::from_value(json!({
+        "visible_windows":[
+            {"handle":"1234abcd1234abcd","display":1,"app":"firefox","bounds":[760,0,1920,1080]},
+            {"handle":"0xb","display":2,"app":"brave-browser","title":"He’s 100% Done - YouTube - Brave","bounds":[0,1080,1710,1440],"focused":true},
+            {"handle":"0xc","display":2,"app":"kitty","title":"Build log","bounds":[1730,1080,1710,1440]}
+        ],
+        "workspaces":[{"name":"Dev","windows":[["HiddenEditor","0xd"]]}],
+        "applications":[{"id":"Mail.desktop","name":"Mail","defaults":["email"],"generic":"Mail Client"}]
+    })).unwrap();
+    d
+}
+fn windows(d: &FakeDesktop) -> Windows<'_> {
+    Windows {
+        state: &d.state,
+        displays: &d.displays,
+    }
+}
+#[test]
+fn handles_roles_titles_and_sides() {
+    let d = desktop();
+    let w = windows(&d);
+    for name in [
+        "left",
+        "focused",
+        "current",
+        "window 0xb",
+        "0xb",
+        "left brave",
+        "lower left browser",
+        "brave browser",
+        "rav",
+        "He s 100% Done - YouTube - Brave",
+    ] {
+        assert_eq!(w.visible_target(name, None).unwrap().handle, "0xb", "{name}");
+    }
+    for name in [
+        "right",
+        "terminal on the right",
+        "window 0xc",
+        "Build log",
+        "kitty window",
+        "lower right terminal",
+        "kitty terminal",
+    ] {
+        assert_eq!(w.visible_target(name, None).unwrap().handle, "0xc", "{name}");
+    }
+    assert_eq!(w.visible_target("1234abcd1234abcd", None).unwrap().display, 1);
+    assert!(matches!(
+        w.visible_target("browser", None),
+        Err(MatchError::Ambiguous(_))
+    ));
+    for name in [
+        "window 0xdead",
+        "left kitty",
+        "right brave",
+        "upper terminal",
+        "browser on the right",
+        "right spotify",
+        "kitty browser",
+    ] {
+        assert!(w.visible_target(name, None).is_err(), "{name}");
+        assert!(w.focus(name).is_err(), "{name}");
+    }
+    assert!(w.visible_target("window 0xc", Some("upper")).is_err());
+}
+#[test]
+fn monitor_qualifiers() {
+    let d = desktop();
+    let w = windows(&d);
+    for name in [
+        "browser on the lower monitor.",
+        "lower browser",
+        "browser lower",
+        "browser lower display",
+        "on the lower monitor browser",
+        "browser in the lower screen",
+        "bottom display browser",
+        "browser on bottom display",
+        "brave sul monitor inferiore",
+        "brave sullo schermo inferiore.",
+        "monitor inferiore browser",
+    ] {
+        assert_eq!(w.visible_target(name, None).unwrap().handle, "0xb", "{name}");
+    }
+    for name in [
+        "window on the upper monitor",
+        "upper window",
+        "top screen",
+        "browser sul monitor superiore",
+        "upper monitor browser",
+    ] {
+        assert_eq!(w.visible_target(name, None).unwrap().display, 1, "{name}");
+    }
+    assert!(w.visible_target("lower browser on the upper monitor", None).is_err());
+}
+#[test]
+fn own_class_required_for_every_app_term() {
+    let mut d = desktop();
+    d.state.visible_windows[1].title =
+        "Terminal Emulator, Kitty docs, Kitty Window, Kitty Browser, Kitty Terminal".into();
+    for q in [
+        "terminal emulator",
+        "kitty window",
+        "kitty browser",
+        "kitty terminal",
+        "terminal window",
+        "kitty docs",
+    ] {
+        assert!(
+            !windows(&d)
+                .visible_target(q, Some("lower"))
+                .is_ok_and(|w| w.handle == "0xb"),
+            "{q}"
+        );
+    }
+    d.state.visible_windows.remove(2);
+    for q in [
+        "terminal emulator",
+        "kitty window",
+        "kitty browser",
+        "kitty terminal",
+        "terminal window",
+    ] {
+        assert!(windows(&d).visible_target(q, None).is_err(), "{q}");
+    }
+}
+#[test]
+fn every_role_handles_desktop_ids_and_uppercase_classes() {
+    for (role, apps) in [
+        ("browser", "brave brave-browser firefox chromium google-chrome zen"),
+        (
+            "terminal",
+            "kitty alacritty foot konsole org.kde.konsole wezterm com.mitchellh.ghostty",
+        ),
+        ("paint", "org.kde.kolourpaint"),
+        ("video", "mpv vlc"),
+        ("player", "mpv vlc"),
+        ("brave-browser", "brave"),
+    ] {
+        for app in apps.split_whitespace() {
+            let mut d = desktop();
+            let tile = &mut d.state.visible_windows[2];
+            tile.app.clear();
+            tile.class = app.to_uppercase();
+            let w = windows(&d);
+            assert_eq!(
+                w.visible_target(&format!("lower right {role}"), None).unwrap().handle,
+                "0xc",
+                "{app}"
+            );
+            assert!(w.visible_target(&format!("upper right {role}"), None).is_err())
+        }
+    }
+}
+#[test]
+fn explicit_first_clause_never_degrades_to_side_only() {
+    let mut d = desktop();
+    let w = windows(&d);
+    let s = "address bar of the browser on the right.";
+    assert_eq!(window_clause(s), Some("browser on the right"));
+    assert!(w.target_window(s, "lower", true).is_err());
+    assert!(
+        w.target_window("clock in the top bar", "lower", false)
+            .unwrap()
+            .is_none()
+    );
+    assert!(w.target_window("search field", "lower", true).unwrap().is_none());
+    for desc in [
+        "security tab in the browser on the left",
+        "Brave search bar",
+        "address bar of window 0xb",
+        "button on the left",
+    ] {
+        assert_eq!(w.target_window(desc, "lower", true).unwrap().unwrap().handle, "0xb");
+    }
+    d.state.visible_windows[2].app = "firefox".into();
+    assert!(matches!(
+        windows(&d).target_window("box of the browser", "lower", true),
+        Err(MatchError::Ambiguous(_))
+    ));
+}
+#[test]
+fn focus_visible_hidden_installed_and_monitor() {
+    let mut d = desktop();
+    let w = windows(&d);
+    for (name, target) in [
+        ("workspace dev", "workspace Dev"),
+        ("workspace 9", "workspace 9"),
+        ("right kitty", "window 0xc"),
+        ("lower", "window 0xb"),
+        ("upper", "window 1234abcd1234abcd"),
+        ("Hidden", "window 0xd"),
+        ("mail", "Mail.desktop"),
+        ("email", "Mail.desktop"),
+        ("client", "Mail.desktop"),
+    ] {
+        assert_eq!(w.focus(name).unwrap(), target);
+    }
+    d.state.visible_windows[1].focused = false;
+    assert!(windows(&d).monitor_window("lower").is_err());
+}
+#[test]
+fn overlapping_tiles_have_no_side_and_invalid_bounds_fail_closed() {
+    let mut d = desktop();
+    let tiles = &mut d.state.visible_windows;
+    tiles[1].bounds = [0, 1080, 800, 400];
+    tiles[2].bounds = [0, 1480, 800, 400];
+    assert_eq!(sides(&tiles[1], tiles), ["top"]);
+    assert_eq!(sides(&tiles[2], tiles), ["bottom"]);
+    tiles[2].bounds[1] -= 1;
+    assert!(sides(&tiles[2], tiles).is_empty());
+    tiles[2].bounds = [1000, 1080, 0, 100];
+    assert!(sides(&tiles[1], tiles).is_empty())
+}
+#[test]
+fn window_state_has_stable_fields_and_clears() {
+    let mut d = desktop();
+    assert_eq!(
+        windows(&d).summary(),
+        "[windows] upper: firefox handle=1234abcd1234abcd xywh=760,0,1920,1080 | lower: brave-browser (He’s 100% Done - YouTube - Brave) handle=0xb left xywh=0,1080,1710,1440 (focused) | lower: kitty (Build log) handle=0xc right xywh=1730,1080,1710,1440"
+    );
+    d.state = DesktopState::default();
+    assert_eq!(windows(&d).summary(), "[windows] none");
+}
