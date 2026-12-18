@@ -63,7 +63,6 @@ QtObject {
             } else if (data.data.who === "user") {
                 if (!listening || !data.data.active) heard = false;
                 listening = microphone && data.data.active;
-                if (listening) beginTurn();
             }
             break;
         case "omni_action":

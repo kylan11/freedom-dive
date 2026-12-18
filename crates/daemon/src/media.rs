@@ -31,10 +31,30 @@ pub(crate) fn same_region(before: &RawDisplayFrame, after: &RawDisplayFrame, poi
     }
     let area = [point[0].saturating_sub(12), point[1].saturating_sub(12), 25, 25];
     let [x, y, w, h] = buffer_crop(before, intersection(area, before.rect).unwrap()).map(|v| v as usize);
-    (y..y + h).all(|row| {
+    let total_pixels = w * h;
+    let total_bytes = total_pixels * 3;
+    let mut changed_pixels = 0usize;
+    let mut sum_diff = 0usize;
+    for row in y..y + h {
         let at = 3 * (row * before.width + x);
-        before.rgb[at..at + 3 * w] == after.rgb[at..at + 3 * w]
-    })
+        let a = &before.rgb[at..at + 3 * w];
+        let b = &after.rgb[at..at + 3 * w];
+        for (pa, pb) in a.as_chunks::<3>().0.iter().zip(b.as_chunks::<3>().0) {
+            let dr = pa[0].abs_diff(pb[0]) as usize;
+            let dg = pa[1].abs_diff(pb[1]) as usize;
+            let db = pa[2].abs_diff(pb[2]) as usize;
+            let max_c = dr.max(dg).max(db);
+            if max_c > 16 {
+                return false;
+            }
+            sum_diff += dr + dg + db;
+            if max_c > 8 {
+                changed_pixels += 1;
+            }
+        }
+    }
+    // Tolerate Hyprland compositor/blur shader noise (±1-2/255) while blocking real UI changes.
+    changed_pixels * 100 <= total_pixels * 2 && sum_diff <= total_bytes * 2
 }
 
 fn spans(src: usize, dst: usize) -> Vec<std::ops::Range<usize>> {
@@ -373,5 +393,22 @@ mod tests {
         assert!(frames.protect(&[]).is_empty());
         frames.observe(frame(1, 240), &[]);
         assert!(frames.latest[&1].0.rgb.iter().all(|&x| x == 240));
+    }
+
+    #[test]
+    fn same_region_tolerates_compositor_blur_noise_but_blocks_real_changes() {
+        let a = frame(1, 80);
+        let mut noisy = frame(1, 80);
+        let rgb = std::sync::Arc::make_mut(&mut noisy.rgb);
+        for (i, b) in rgb.iter_mut().enumerate() {
+            if i % 11 == 0 {
+                *b = 82;
+            }
+        }
+        assert!(same_region(&a, &noisy, [15, 10]));
+        let mut changed = frame(1, 80);
+        let stride = changed.width;
+        std::sync::Arc::make_mut(&mut changed.rgb)[(10 * stride + 15) * 3] = 200;
+        assert!(!same_region(&a, &changed, [15, 10]));
     }
 }

@@ -328,7 +328,8 @@ struct StrictConfirmation {
             count = 0;
         }
         ++count;
-        return endpoint && count >= 2;
+        // At utterance end, commit either repeated agreement or a single high-margin complete decode.
+        return endpoint && (count >= 2 || margin >= 4.0f);
     }
 };
 
@@ -1617,7 +1618,7 @@ void self_test(const string &path, SileroVad &vad) {
     };
     auto strong = proposal("scroll(lower, \"up\")", 2.0f);
     auto idle = proposal("idle()", -0.1f);
-    for (auto second : {strong, candidate, idle, proposal("close(\"Notes\")", 9.0f)}) {
+    for (auto second : {strong, candidate, idle, proposal("close(\"Notes\")", 3.0f)}) {
         start_voice();
         require(!speech.retry_endpoint(strong) && !speech.confirm(idle, false) &&
                 !speech.retry_endpoint(strong), "retry before endpoint");
@@ -1630,6 +1631,13 @@ void self_test(const string &path, SileroVad &vad) {
                 !speech.retry_endpoint(strong), "bounded endpoint retry");
         require(speech.confirm(second, false) == (second.raw == strong.raw), "retry changed action");
     }
+    // Single high-margin complete endpoint decode commits without requiring a matching truncated partial.
+    start_voice();
+    speech.quiet = tail_samples;
+    require(speech.confirm(proposal("focus(\"workspace 3\")", 8.2f), false), "high-margin endpoint focus");
+    start_voice();
+    speech.quiet = tail_samples;
+    require(!speech.confirm(proposal("focus(\"workspace 3\")", 3.9f), false), "sub-threshold single endpoint focus");
     start_voice();
     speech.quiet = tail_samples;
     require(!speech.retry_endpoint(strong), "retry without a truncated partial");

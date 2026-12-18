@@ -301,13 +301,29 @@ pub(crate) fn close_object(request: &str) -> Result<String, String> {
     Ok(window_name(object))
 }
 
+fn workspace_number(word: &str) -> &str {
+    match word {
+        "one" | "uno" => "1",
+        "two" | "due" => "2",
+        "three" | "tre" => "3",
+        "four" | "quattro" => "4",
+        "five" | "cinque" => "5",
+        "six" | "sei" => "6",
+        "seven" | "sette" => "7",
+        "eight" | "otto" => "8",
+        "nine" | "nove" => "9",
+        "ten" | "dieci" => "10",
+        _ => word,
+    }
+}
+
 fn window_name(object: &str) -> String {
-    let object = ["the ", "il ", "la "]
+    let object = ["the ", "il ", "la ", "lo ", "l'"]
         .iter()
         .find_map(|p| object.strip_prefix(p))
         .unwrap_or(object)
         .trim();
-    object
+    let mut words: Vec<&str> = object
         .split_whitespace()
         .map(|w| match w {
             "terminale" => "terminal",
@@ -316,8 +332,11 @@ fn window_name(object: &str) -> String {
             "sinistra" => "left",
             _ => w,
         })
-        .collect::<Vec<_>>()
-        .join(" ")
+        .collect();
+    if words.len() == 2 && words[0] == "workspace" {
+        words[1] = workspace_number(words[1]);
+    }
+    words.join(" ")
 }
 
 pub(crate) fn focus_object(request: &str) -> Result<String, String> {
@@ -331,13 +350,21 @@ pub(crate) fn focus_object(request: &str) -> Result<String, String> {
         "apri ",
         "aprire ",
         "avvia ",
-        "vai su ",
+        "vai sulla ",
         "vai sullo ",
         "vai sul ",
+        "vai su ",
+        "vai alla ",
+        "vai al ",
+        "vai a ",
         "go to ",
-        "passa a ",
+        "passa alla ",
         "passa allo ",
         "passa al ",
+        "passa a ",
+        "passa sulla ",
+        "passa sul ",
+        "passa su ",
     ]
     .into_iter()
     .find_map(|p| lower.strip_prefix(p).map(|s| (p, s)))
@@ -374,15 +401,50 @@ pub(crate) fn visual_request(request: &str, op: &str, desc: &str) -> Result<Opti
         ("clic destro ", "right_click"),
         ("move to ", "move"),
         ("move ", "move"),
+        ("spostati su ", "move"),
         ("sposta ", "move"),
+        ("click on ", "click"),
         ("click ", "click"),
+        ("clicca sulla ", "click"),
+        ("clicca sullo ", "click"),
+        ("clicca sul ", "click"),
+        ("clicca su ", "click"),
         ("clicca ", "click"),
         ("cliccare ", "click"),
         ("clic ", "click"),
+        ("premi sulla ", "click"),
+        ("premi sul ", "click"),
+        ("premi su ", "click"),
+        ("premi ", "click"),
+        ("seleziona ", "click"),
+        ("select ", "click"),
+        ("tocca ", "click"),
+        ("schiaccia ", "click"),
         ("open ", "click"),
         ("apri ", "click"),
         ("aprire ", "click"),
+        ("vai sulla ", "click"),
+        ("vai sullo ", "click"),
+        ("vai sul ", "click"),
+        ("vai sulle ", "click"),
+        ("vai sugli ", "click"),
+        ("vai sui ", "click"),
         ("vai su ", "click"),
+        ("vai alla ", "click"),
+        ("vai allo ", "click"),
+        ("vai al ", "click"),
+        ("vai a ", "click"),
+        ("vai nella ", "click"),
+        ("vai nel ", "click"),
+        ("vai in ", "click"),
+        ("passa sulla ", "click"),
+        ("passa sul ", "click"),
+        ("passa su ", "click"),
+        ("passa alla ", "click"),
+        ("passa allo ", "click"),
+        ("passa al ", "click"),
+        ("passa a ", "click"),
+        ("switch to ", "click"),
         ("go to ", "click"),
     ]
     .into_iter()
@@ -405,8 +467,14 @@ pub(crate) fn visual_request(request: &str, op: &str, desc: &str) -> Result<Opti
     let label = label
         .trim_start_matches("on ")
         .trim_start_matches("the ")
+        .trim_start_matches("sulla ")
+        .trim_start_matches("sullo ")
+        .trim_start_matches("sul ")
         .trim_start_matches("su ")
+        .trim_start_matches("alla ")
+        .trim_start_matches("al ")
         .trim_start_matches("la ")
+        .trim_start_matches("lo ")
         .trim_start_matches("il ");
     let label = CLAUSE.find(label).map_or(label, |m| &label[..m.start()]);
     let label = label
@@ -415,6 +483,7 @@ pub(crate) fn visual_request(request: &str, op: &str, desc: &str) -> Result<Opti
         .replace("freccia a sinistra", "left arrow")
         .replace("freccia sinistra", "left arrow")
         .replace("scheda di ", "scheda ")
+        .replace("tab di ", "tab ")
         .replace("scheda del browser", "scheda")
         .replace("browser tab", "tab")
         .replace("page tab", "tab")
@@ -438,7 +507,45 @@ pub(crate) fn visual_request(request: &str, op: &str, desc: &str) -> Result<Opti
             "chiudi" => "close",
             w => w,
         })
-        .filter(|w| !matches!(*w, "the" | "button" | "icon" | "on" | "a" | "to"));
+        .filter(|w| {
+            !matches!(
+                *w,
+                "the"
+                    | "button"
+                    | "icon"
+                    | "on"
+                    | "a"
+                    | "an"
+                    | "to"
+                    | "of"
+                    | "in"
+                    | "di"
+                    | "del"
+                    | "della"
+                    | "dello"
+                    | "dei"
+                    | "degli"
+                    | "delle"
+                    | "su"
+                    | "sul"
+                    | "sulla"
+                    | "sullo"
+                    | "sui"
+                    | "sugli"
+                    | "sulle"
+                    | "il"
+                    | "lo"
+                    | "la"
+                    | "i"
+                    | "gli"
+                    | "le"
+                    | "un"
+                    | "una"
+                    | "al"
+                    | "alla"
+                    | "allo"
+            )
+        });
     // The original request supplies the role even if the description omits it.
     let role_word = |w: &str| matches!(w, "tab" | "bookmark" | "link" | "item" | "entry" | "option");
     let named = required.clone().any(|w| !role_word(w));
@@ -903,11 +1010,13 @@ impl<'a> Windows<'a> {
             return Err(MatchError::Missing(target.into()));
         }
         if let Some(name) = q.strip_prefix("workspace ") {
-            let space = self.state.workspaces.iter().find(|w| w.name.to_lowercase() == name);
-            return Ok(format!(
-                "workspace {}",
-                space.map_or_else(|| strip(target).split_once(' ').unwrap().1, |s| &s.name)
-            ));
+            let norm_name = workspace_number(name.trim());
+            let space = self
+                .state
+                .workspaces
+                .iter()
+                .find(|w| w.name.to_lowercase() == norm_name);
+            return Ok(format!("workspace {}", space.map_or(norm_name, |s| s.name.as_str())));
         }
         if self.has_slot(&q) {
             return Ok(format!("window {}", self.monitor_window(&q)?.handle));
@@ -1260,5 +1369,16 @@ mod command_tests {
         for s in ["Please open Terminal", "scrivi Freedom Dive", "Mi apri il browser?"] {
             assert!(!self_launch_request(s), "{s}");
         }
+        for (req, desc) in [
+            ("vai sulla tab di Netflix", "Netflix"),
+            ("Vai su la tab di Netflix.", "Netflix"),
+            ("passa alla scheda di GitHub", "GitHub"),
+            ("clicca sul pulsante Accedi", "Accedi"),
+        ] {
+            assert_eq!(visual_request(req, "click", desc).unwrap(), None, "{req}");
+        }
+        assert_eq!(focus_object("Vai su workspace uno.").unwrap(), "workspace 1");
+        assert_eq!(focus_object("Switch to workspace two").unwrap(), "workspace 2");
+        assert_eq!(focus_object("Vai su workspace 3").unwrap(), "workspace 3");
     }
 }

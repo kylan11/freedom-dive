@@ -380,6 +380,7 @@ impl Snapshot {
                 } else {
                     if let Some(space) = name.strip_prefix("workspace ")
                         && !self.state.workspaces.iter().any(|w| w.name == space)
+                        && !space.parse::<u32>().is_ok_and(|n| (1..=20).contains(&n))
                     {
                         return Err("unknown workspace".into());
                     }
