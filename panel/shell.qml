@@ -15,6 +15,11 @@ ShellRoot {
 
     property bool closing: false
     property bool editing: false
+    onEditingChanged: {
+        if (!worker.running || !status.ready) return;
+        worker.write(editing ? "/stop\n/edit on\n" : "/edit off\n");
+        if (editing) status.beginTurn();
+    }
     property string failure: ""
     property string lastError: ""
     readonly property color ink: "#eef4ff"
@@ -23,11 +28,12 @@ ShellRoot {
     readonly property bool symbolFont: Qt.fontFamilies().indexOf("Material Symbols Rounded") >= 0
 
     function submit(text: string): void {
-        if (!text.trim() || !status.ready) return;
+        if (!root.editing || !status.ready) return;
         root.editing = false;
         entry.clear();
+        if (!text.trim()) return;
         status.lastRequest = text.trim();
-        worker.write(text.trim() + "\n");
+        worker.write("/text " + text.replace(/[\r\n]/g, " ") + "\n");
     }
 
     function finish(): void {
@@ -118,19 +124,22 @@ ShellRoot {
         layer: WlrLayer.Overlay
         exclusionMode: ExclusionMode.Ignore
         keyboardFocus: root.editing ? WlrKeyboardFocus.Exclusive : WlrKeyboardFocus.None
-        implicitWidth: root.editing || response.visible || rejection.visible || prompt.visible || status.lastAction || status.heard ? 480 : 336
-        implicitHeight: content.implicitHeight + 24
+        // Keep the protected layer fixed while only the visible controls intercept input.
+        implicitWidth: 480
+        implicitHeight: 380
+        mask: Region { item: content }
 
         ColumnLayout {
             id: content
-            width: parent.width - 8
-            x: 4
-            y: 4
+            width: root.editing || response.visible || rejection.visible || prompt.visible || status.lastAction || status.heard ? 472 : 328
+            anchors.horizontalCenter: parent.horizontalCenter
+            anchors.bottom: parent.bottom
+            anchors.bottomMargin: 20
             spacing: 6
 
             Rectangle {
                 id: rejection
-                visible: status.rejection !== "" && !root.failure
+                visible: status.rejection !== "" && !root.failure && !prompt.visible
                 Layout.fillWidth: true
                 implicitHeight: Math.max(46, reason.implicitHeight + 20)
                 radius: 16
@@ -162,7 +171,7 @@ ShellRoot {
 
             Rectangle {
                 id: response
-                visible: status.reply !== "" || root.failure !== ""
+                visible: (status.reply !== "" || root.failure !== "") && !rejection.visible && !prompt.visible
                 Layout.fillWidth: true
                 implicitHeight: Math.max(72, Math.min(290, message.contentHeight + 28))
                 radius: 20
@@ -226,23 +235,34 @@ ShellRoot {
                 id: prompt
                 visible: !!status.confirmation && status.ready
                 Layout.fillWidth: true
-                implicitHeight: Math.max(56, question.implicitHeight + 20)
+                implicitHeight: Math.max(56, Math.min(290, question.implicitHeight + 20))
                 radius: 16
                 color: "#fc1b2b30"
                 border.color: root.accent
 
-                Text {
-                    id: question
+                Flickable {
+                    id: promptScroll
                     x: 16
+                    y: 10
                     width: parent.width - 112
-                    anchors.verticalCenter: parent.verticalCenter
-                    text: status.confirmation ? status.confirmation.summary : ""
-                    textFormat: Text.PlainText
-                    wrapMode: Text.Wrap
-                    font.pixelSize: 14
-                    color: root.ink
+                    height: parent.height - 20
+                    contentHeight: question.implicitHeight
+                    clip: true
+                    boundsBehavior: Flickable.StopAtBounds
+                    ScrollBar.vertical: ScrollBar {}
+                    Text {
+                        id: question
+                        width: promptScroll.width - 8
+                        text: status.confirmation ? status.confirmation.summary : ""
+                        textFormat: Text.PlainText
+                        wrapMode: Text.Wrap
+                        font.pixelSize: 14
+                        color: root.ink
+                        onTextChanged: promptScroll.contentY = 0
+                    }
                 }
                 Row {
+                    enabled: !status.answered
                     anchors.right: parent.right
                     anchors.rightMargin: 8
                     anchors.verticalCenter: parent.verticalCenter
@@ -349,6 +369,15 @@ ShellRoot {
                             placeholderText: "Ask Freedom Dive…"
                             background: null
                             onAccepted: root.submit(text)
+                            onActiveFocusChanged: {
+                                if (activeFocus || !root.editing) return;
+                                Qt.callLater(() => {
+                                    if (!entry.activeFocus && root.editing) {
+                                        entry.clear();
+                                        root.editing = false;
+                                    }
+                                });
+                            }
                             Keys.onEscapePressed: {
                                 entry.clear();
                                 root.editing = false;
@@ -363,10 +392,10 @@ ShellRoot {
                         onClicked: root.submit(entry.text)
                     }
                     Action {
-                        symbol: status.microphone ? "mic" : "mic_off"
-                        hint: status.microphone ? "Mute microphone" : "Enable microphone"
-                        enabled: status.ready
-                        tint: status.microphone ? root.accent : root.muted
+                        symbol: enabled && status.microphone ? "mic" : "mic_off"
+                        hint: !enabled ? "Microphone paused" : status.microphone ? "Mute microphone" : "Enable microphone"
+                        enabled: status.ready && !root.editing && !status.confirmation
+                        tint: enabled && status.microphone ? root.accent : root.muted
                         onClicked: worker.write(status.microphone ? "/mic off\n" : "/mic on\n")
                     }
                     Action {

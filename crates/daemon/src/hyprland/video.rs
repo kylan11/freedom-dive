@@ -1,5 +1,8 @@
-use super::layout::{Layout, err};
-use crate::{events::ts_ms, types::RawDisplayFrame};
+use super::layout::{HyprIPC, Layout, err};
+use crate::{
+    events::ts_ms,
+    types::{RawDisplayFrame, Rect},
+};
 use memmap2::Mmap;
 use std::os::fd::AsFd;
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError};
@@ -34,6 +37,7 @@ struct Buffer {
 }
 
 struct Head {
+    masks: Vec<Rect>,
     output: wl_output::WlOutput,
     name: String,
     buffer: Option<Buffer>,
@@ -42,6 +46,7 @@ struct Head {
 }
 
 struct Stream {
+    ipc: HyprIPC,
     layout: Layout,
     heads: Vec<Head>,
     manager: ZwlrScreencopyManagerV1,
@@ -90,8 +95,10 @@ delegate_noop!(Stream: ignore wl_shm_pool::WlShmPool);
 delegate_noop!(Stream: ignore ZwlrScreencopyManagerV1);
 
 impl Stream {
-    fn request(&self, id: usize, q: &QueueHandle<Self>) {
+    fn request(&mut self, id: usize, q: &QueueHandle<Self>) -> Result<(), String> {
+        self.heads[id].masks = self.ipc.layers(&self.layout)?;
         self.manager.capture_output(0, &self.heads[id].output, q, id);
+        Ok(())
     }
 
     fn allocate(
@@ -175,14 +182,15 @@ impl Stream {
         self.seq += 1;
         let displays = self.layout.displays();
         let captured = ts_ms() - head.captured.unwrap().elapsed().as_secs_f64() * 1000.;
-        self.frames[id] = Some(RawDisplayFrame::from_rgb(
-            &displays[id],
-            &displays,
-            b.size,
-            pixels,
-            self.seq,
-            captured,
-        )?);
+        let mut frame = RawDisplayFrame::from_rgb(&displays[id], &displays, b.size, pixels, self.seq, captured)?;
+        let current = self.ipc.layers(&self.layout)?;
+        if current != head.masks {
+            self.frames[id] = None;
+            self.heads[id].captured = None;
+            return Ok(());
+        }
+        crate::media::mask(&mut frame, &current);
+        self.frames[id] = Some(frame);
         self.changed = true;
         Ok(())
     }
@@ -223,7 +231,7 @@ impl Stream {
                 self.heads[id].captured = Some(presentation(tv_sec_hi, tv_sec_lo, tv_nsec, now, clock));
                 self.copy_pixels(id)?;
                 frame.destroy();
-                self.request(id, q);
+                self.request(id, q)?;
             }
             copy::Event::Failed => return Err("screen capture stopped".into()),
             _ => {}
@@ -231,12 +239,13 @@ impl Stream {
         Ok(())
     }
 
-    fn run(layout: Layout, latest: &Latest, tx: &SyncSender<Result<(), String>>) -> Result<(), String> {
+    fn run(ipc: HyprIPC, layout: Layout, latest: &Latest, tx: &SyncSender<Result<(), String>>) -> Result<(), String> {
         let conn = Connection::connect_to_env().map_err(err)?;
         let (globals, mut queue) = registry_queue_init::<Self>(&conn).map_err(err)?;
         let q = queue.handle();
         let size = layout.outputs.len();
         let mut s = Stream {
+            ipc,
             layout,
             heads: vec![],
             manager: globals.bind(&q, 3..=3, ()).map_err(err)?,
@@ -250,6 +259,7 @@ impl Stream {
             if g.interface == wl_output::WlOutput::interface().name && g.version >= 4 {
                 let output = globals.registry().bind(g.name, 4, &q, s.heads.len());
                 s.heads.push(Head {
+                    masks: vec![],
                     output,
                     name: String::new(),
                     buffer: None,
@@ -270,7 +280,7 @@ impl Stream {
             return Err("could not match Wayland outputs to the desktop".into());
         }
         for i in 0..s.heads.len() {
-            s.request(i, &q);
+            s.request(i, &q)?;
         }
         loop {
             queue.blocking_dispatch(&mut s).map_err(err)?;
@@ -319,12 +329,12 @@ pub struct Capture {
     latest: Arc<Latest>,
 }
 impl Capture {
-    pub fn start(layout: Layout, stop: &std::sync::atomic::AtomicBool) -> Result<Self, String> {
+    pub fn start(ipc: HyprIPC, layout: Layout, stop: &std::sync::atomic::AtomicBool) -> Result<Self, String> {
         let (tx, video) = mpsc::sync_channel(1);
         let latest = Arc::new(Mutex::new(vec![None; layout.outputs.len()]));
         let pixels = latest.clone();
         std::thread::spawn(move || {
-            if let Err(e) = Stream::run(layout, &pixels, &tx) {
+            if let Err(e) = Stream::run(ipc, layout, &pixels, &tx) {
                 let _ = tx.send(Err(e));
             }
         });

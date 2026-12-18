@@ -35,8 +35,10 @@ fn decode(line: &str) -> Result<Input, String> {
                 "/mic off".into()
             }
         }
-        "text" => v["text"].as_str().ok_or("missing text")?.to_owned(),
-        "frame_jpeg" | "windows" | "audio_pcm" | "simulate_focus_fail" => return Ok(Input::Replay(v)),
+        "text" => format!("/text {}", v["text"].as_str().ok_or("missing text")?),
+        "frame_jpeg" | "layers" | "protected_rects" | "windows" | "audio_pcm" | "simulate_focus_fail" => {
+            return Ok(Input::Replay(v));
+        }
         _ => return Err("unknown replay command".into()),
     };
     Ok(Input::Command(cmd))
@@ -149,6 +151,19 @@ fn run() -> Result<(), String> {
                     seq += 1;
                     frame(c, &v, seq)?
                 }
+                "layers" | "protected_rects" => {
+                    let rects = v
+                        .get("protected_rects")
+                        .or_else(|| v.get("layers"))
+                        .or_else(|| v.get("rects"))
+                        .ok_or("missing protected_rects")?;
+                    c.desktop.state.protected_rects = if rects.is_object() {
+                        freedom_dive::hyprland::protected_layers(&c.desktop.displays, rects)?
+                    } else {
+                        serde_json::from_value(rects.clone()).map_err(fail)?
+                    };
+                    c.sync()?;
+                }
                 "windows" => {
                     let mut s: DesktopState = serde_json::from_value(v.clone()).map_err(fail)?;
                     if !v["windows"].is_null() {
@@ -159,6 +174,9 @@ fn run() -> Result<(), String> {
                         .any(|w| !c.desktop.displays.iter().any(|d| d.id == w.display))
                     {
                         return Err("window refers to an unknown display".into());
+                    }
+                    if v.get("protected_rects").is_none() {
+                        s.protected_rects.clone_from(&c.desktop.state.protected_rects);
                     }
                     c.desktop.state = s;
                     c.sync()?;

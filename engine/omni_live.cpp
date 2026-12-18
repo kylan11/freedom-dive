@@ -1,4 +1,5 @@
 #include "base64.hpp"
+#include "silero_vad.hpp"
 #include "common.h"
 #include "gguf.h"
 #include "llama-cpp.h"
@@ -19,6 +20,9 @@
 #include <deque>
 #include <dlfcn.h>
 #include <filesystem>
+#include <fstream>
+#include <map>
+#include <random>
 #include <initializer_list>
 #include <memory>
 #include <mutex>
@@ -39,19 +43,23 @@ using std::string_view;
 using std::vector;
 using Tokens = vector<llama_token>;
 
-constexpr int context_size = 8192, batch_size = 512, threads = 6;
-constexpr int context_limit = context_size - 2048;
+constexpr int context_size = 4096, batch_size = 512, threads = 6;
+constexpr int context_limit = context_size - 1024;
 constexpr int token_limit = 96;
 constexpr int input_rate = 16000;
 constexpr size_t audio_limit = 10 * input_rate;
+constexpr size_t preroll_samples = input_rate * 500 / 1000;
 constexpr size_t tail_samples = input_rate * 320 / 1000;
+constexpr size_t quiet_tail_samples = input_rate * 260 / 1000;
+constexpr size_t vad_tail_samples = input_rate * 420 / 1000;
 constexpr float silence = 0.0025f;
+constexpr float vad_offset_prob = 0.30f;
 constexpr char system_turn[] = "<|im_start|>system\n";
 constexpr char user_turn[] = "<|im_end|>\n<|im_start|>user\n";
 constexpr char model_turn[] = "<|im_end|>\n<|im_start|>assistant\n";
 // Single GBNF for idle and running states; idle cancel() is swallowed cleanly instead of forcing a mutating fallback.
 constexpr char grammar_cot[] =
-    R"gbnf(root ::= "heard(" arg ") " act
+    R"gbnf(root ::= "heard(" arg ") " act | "heard(\"\") idle()"
 act ::= "idle()" | "cancel()" | ("click" | "double_click" | "right_click" | "move") "(" disp ", " target ")" | "drag(" disp ", " target ", " target ")" | "scroll(" disp ", " (target ", ")? "\"" ("up" | "down") "\")" | ("focus" | "close") "(" target ")" | "type(" (disp ", " target ", ")? arg ")" | "say(" arg ")" | "press(" (disp ", ")? keycombo ")"
 disp ::= "upper" | "lower"
 target ::= "\"" [A-Za-z0-9] [A-Za-z0-9 ._%+:/-]* "\""
@@ -80,11 +88,18 @@ FIRST write verbatim what the speaker said inside heard("..."), THEN a single sp
   heard("...") cancel()
   heard("...") idle()
 Rules:
+- CRITICAL LANGUAGE RULE: Match the language of THIS current utterance ONLY (English request -> English reply, Italian request -> Italian reply). NEVER inherit the language of an earlier turn in conversation history. Use [time] for the current local time.
+- Typed user requests are addressed to you. Act on any clear typed command (apri, scrivi, click, type, scroll, press, focus, close, say) and answer direct questions instead of idling.
+- When typing into a field, emit type(disp, "address bar", "text") with the requested field and exact text directly. NEVER emit focus("Brave") or focus another app for a typing command.
+- Silence or non-speech: heard("") idle(). Never repeat a previous request.
+- For any explicit "open X", "apri X", "vai su X", "go to X" or "click X" request naming a website, bookmark or UI label, ALWAYS emit click(disp, "X") with that requested label. The high-resolution visual grounder will verify it and safely abstain if absent. NEVER substitute "address bar" or output idle() for a clear typed command. Reserve focus(...) for desktop windows, workspaces, installed apps or explicit monitor switching.
+- Closing a tab ("close this tab", "chiudi questa scheda") uses press("ctrl+w"); opening a new tab uses press("ctrl+t"). Closing a window or app ("close the browser", "close the browser window", "chiudi il browser", "chiudi il terminale") MUST emit close("window or app name"), NEVER press("ctrl+w") or idle().
+- Bare scroll: ALWAYS use the focused window on its monitor without inventing a target; direction words ("up"/"down"/"su"/"giù") set only the scroll direction, never the monitor.
 - Explicit stop/abort while [state: running]: emit cancel() immediately. While [state: idle]: emit idle().
-- Use say(...) ONLY when the speaker directly addresses you as the assistant or directly asks what is open/shown on a monitor (1 short sentence <= 12 words in the exact language spoken), or to report a requested target is absent.
-- Background conversation, broadcasts, news, speeches, or remarks/questions not addressed to the desktop assistant MUST return idle() — never reply with say(...).
-- Window close/focus: verify BOTH app and side/monitor against [windows]. If the requested app or side does not match [windows], return idle() or say(...); never pick the wrong side or substitute another app. Never use cancel() to close a window.
-- Clicking/dragging/typing/scrolling: select the monitor whose screenshot shows that element and describe the visual widget in English (for type(), describe the input box itself, never a nearby status label; for sliders, describe the movable handle and target position along the track). If absent on screen, return idle() or say(...).
+- Use say(...) ONLY when the speaker directly addresses you in the second person ("you"/"tu", e.g. asking if you can hear them, asking the current time, or asking what is on screen). Reply in one short sentence of at most 12 words.
+- Rhetorical questions, political, philosophical, or first-person-plural questions ("Can we...", "Should we...", "Possiamo..."), parliamentary speeches, podcasts, background conversation or general remarks not addressing the desktop assistant MUST output idle(). NEVER output say(...) stating you have no instructions, no real-time information, or did not understand.
+- Window close/focus: match common app categories (browser -> brave/firefox/chromium, terminal -> kitty/alacritty) AND verify app and side/monitor against [windows]. Only return idle() if no matching app exists on the requested side/monitor; never pick the wrong side or substitute another app. Never use cancel() to close a window.
+- Clicking/dragging/typing/scrolling: select the monitor showing the element. Keep named labels verbatim. Describe unnamed widgets in English (for type(), describe the input box itself, never a nearby status label; for sliders, describe the movable handle and target position along the track). If an unnamed control is absent, return idle().
 - Media playback shortcuts: send space/left/right with press(disp, key) to the monitor showing the media player.
 - Self-corrections (when the speaker retracts a first choice and names another): discard the retracted choice completely and emit ONLY the final corrected action; emit idle() while a retraction is still incomplete.
 - Multi-step commands: emit the first unambiguous step as soon as it is complete; emit subsequent steps only from subsequent speech.)prompt";
@@ -231,6 +246,17 @@ string normalize_call(string_view call) {
     return out;
 }
 
+bool is_empty_filler_reply(string_view reply) {
+    auto text = normalize_call(reply);
+    for (auto phrase : {"non ho ricevuto", "nessuna istruzione", "nessun comando", "non ho informazioni",
+                        "non ho capito", "no specific instruction", "i have no instruction", "i did not receive",
+                        "i don't have real-time", "i don’t have real-time", "i have no real-time",
+                        "i didn't understand", "i did not understand"}) {
+        if (text.find(phrase) != string::npos) return true;
+    }
+    return false;
+}
+
 size_t heard_end(string_view raw) {
     if (raw.rfind("heard(\"", 0) != 0) return string::npos;
     for (size_t i = 7; i < raw.size(); ++i) {
@@ -253,27 +279,6 @@ string extract_heard(const string &raw) {
     if (end == string::npos) return "";
     auto text = json::parse(raw.substr(6, end - 7), nullptr, false);
     return text.is_string() ? text.get<string>() : "";
-}
-
-int count_words(string_view s) {
-    int n = 0;
-    bool in_word = false;
-    for (unsigned char c : s) {
-        bool w = std::isalnum(c) || c >= 0x80;
-        if (w && !in_word) ++n;
-        in_word = w;
-    }
-    return n;
-}
-
-bool has_second_sentence(string_view s) {
-    // A short retraction like "No wait." must not trigger the first step.
-    for (size_t i = 0; i + 2 < s.size(); ++i) {
-        if ((s[i] == '.' || s[i] == '?' || s[i] == '!') && s[i + 1] == ' ') {
-            if (count_words(s.substr(i + 2)) >= 4) return true;
-        }
-    }
-    return false;
 }
 
 bool is_idle_guard_word(string_view heard) {
@@ -299,7 +304,6 @@ bool is_idle_guard_word(string_view heard) {
 struct StrictConfirmation {
     float cutoff;
     int required;
-    static constexpr bool pause_confirm = true;
     string pending;
     int count = 0;
 
@@ -312,21 +316,19 @@ struct StrictConfirmation {
         count = 0;
     }
 
-    bool accept(const string &call, const string &heard, float margin, bool immediate, bool tail_paused) {
+    bool accept(const string &call, float margin, bool immediate, bool endpoint) {
         if (call.empty() || call == "idle()" || (!immediate && !(margin > cutoff))) {
             reset();
             return false;
         }
-        if (!immediate && !(pause_confirm && tail_paused)) {
-            auto key = normalize_call(call);
-            if (pending != key) {
-                pending = std::move(key);
-                count = 0;
-            }
-            if (++count < required || !has_second_sentence(heard)) return false;
+        if (immediate) return true;
+        const string key = call.rfind("say(", 0) == 0 ? "say" : call;
+        if (pending != key) {
+            pending = key;
+            count = 0;
         }
-        reset();
-        return true;
+        ++count;
+        return endpoint && count >= 2;
     }
 };
 
@@ -358,12 +360,13 @@ float pcm_rms(const vector<float> &pcm, size_t limit = audio_limit) {
     return float(std::sqrt(energy / n));
 }
 
-mtmd::bitmap_ptr audio_bitmap(const vector<float> &pcm, int rate) {
+mtmd::bitmap_ptr audio_bitmap(const vector<float> &pcm, int rate, size_t trim_silence = 0) {
     // Each fork replays the whole window, so filter history must start at its first sample.
     mtmd_helper::resampler_ptr resampler(mtmd_helper_resampler_init(input_rate, rate));
     require(bool(resampler), "resampler initialization failed");
     const float *out = nullptr;
-    auto n = mtmd_helper_resampler_process(resampler.get(), pcm.data(), pcm.size(), &out);
+    require(trim_silence < pcm.size(), "missing speech samples");
+    auto n = mtmd_helper_resampler_process(resampler.get(), pcm.data(), pcm.size() - trim_silence, &out);
     require(n > 0 && out, "audio resampling failed");
     return mtmd::bitmap_ptr(mtmd_bitmap_init_from_audio(n, out));
 }
@@ -371,17 +374,47 @@ mtmd::bitmap_ptr audio_bitmap(const vector<float> &pcm, int rate) {
 struct Input {
     string op, text;
     vector<string> frames;
-    std::deque<vector<float>> audio;
-    size_t samples = 0;
+    vector<float> audio;
     unsigned epoch = 0;
+    uint64_t turn_id = 0;
+    size_t chunk = 5600;
+    json windows;
+    string source;
 };
 
 class Inbox {
     const DisplayLayout &layout;
-    std::mutex mutex;
+    mutable std::mutex mutex;
     std::condition_variable available;
     std::deque<Input> queue;
+    size_t queued_audio = 0;
+    double next_drop_log = 0;
     std::atomic<unsigned> epoch{0};
+    uint64_t newest = 0;
+
+    void evict_audio() {
+        auto oldest = std::find_if(queue.begin(), queue.end(), [](const Input &i) { return !i.audio.empty(); });
+        // Keep a coalesced screen update on its side of any intervening control.
+        auto next = oldest + 1;
+        if (next != queue.end() && next->op == "media") {
+            for (size_t i = 0; i < next->frames.size(); ++i)
+                if (next->frames[i].empty()) next->frames[i] = std::move(oldest->frames[i]);
+            queue.erase(oldest);
+        } else if (std::any_of(oldest->frames.begin(), oldest->frames.end(), [](const string &s) { return !s.empty(); })) {
+            oldest->audio.clear();
+            oldest->turn_id = 0;
+        } else {
+            queue.erase(oldest);
+        }
+        --queued_audio;
+        const auto now = now_ms();
+        if (now >= next_drop_log) {
+            next_drop_log = now + 5000;
+            pollfd log{STDERR_FILENO, POLLOUT, 0};
+            if (poll(&log, 1, 0) > 0 && (log.revents & POLLOUT))
+                std::fputs("[omni] dropped stale audio frames\n", stderr);
+        }
+    }
 
 public:
     explicit Inbox(const DisplayLayout &layout) : layout(layout) {}
@@ -400,36 +433,44 @@ public:
             require(!payload.empty(), "empty JPEG");
         } else if (op == "audio") {
             pcm = pcm16(base64::decode(msg.at("pcm_b64").get_ref<const string &>()));
+            require(pcm.size() == SileroVad::frame, "audio must be a 20 ms frame");
         } else if (op == "note" || op == "text" || op == "state") {
             payload = msg.at("text").get<string>();
         } else if (op == "error") {
             payload = msg.at("message").get<string>();
         }
         std::lock_guard lock(mutex);
-        if (op == "cancel" || op == "close") ++epoch;
+        const auto id = msg.value("turn_id", uint64_t{0});
+        if (op == "cancel") {
+            unsigned next = msg.at("epoch").get<unsigned>();
+            if (next <= epoch) return;
+            epoch = next;
+        } else if (op == "close") ++epoch;
+        else if (op == "audio" || op == "text" || op == "note") {
+            if (!id || msg.at("epoch") != epoch.load()) return;
+            if (op != "note") {
+                if (id <= newest) return;
+                newest = id;
+            }
+        }
+        if (op == "audio" && queued_audio >= audio_limit / SileroVad::frame) evict_audio();
         // Text, outcome and control messages delimit continuous media batches.
-        if (!media || queue.empty() || queue.back().op != "media") {
+        if (!media || queue.empty() || queue.back().op != "media" || (op == "audio" && queue.back().turn_id)) {
             auto &item = queue.emplace_back();
             item.op = media ? "media" : op;
             if (media) item.frames.resize(layout.names.size());
             item.epoch = epoch;
         }
         auto &item = queue.back();
+        if (op != "frame") item.turn_id = id;
+        if (op == "state") item.windows = msg.value("windows", json(nullptr));
+        if (op == "note") item.source = msg.at("source").get<string>();
         if (op == "frame") {
             item.frames[slot] = std::move(payload);
         } else if (op == "audio") {
-            // Preserve silence boundaries even when multiple microphone packets coalesce.
-            item.samples += pcm.size();
-            item.audio.push_back(std::move(pcm));
-            while (item.samples > audio_limit) {
-                auto &first = item.audio.front();
-                size_t drop = std::min(first.size(), item.samples - audio_limit);
-                item.samples -= drop;
-                if (drop == first.size())
-                    item.audio.pop_front();
-                else
-                    first.erase(first.begin(), first.begin() + drop);
-            }
+            item.chunk = std::clamp(msg.value("chunk_ms", 350), 120, 1000) * 16;
+            item.audio = std::move(pcm);
+            ++queued_audio;
         } else {
             item.text = std::move(payload);
         }
@@ -441,15 +482,13 @@ public:
         available.wait(lock, [&] { return !queue.empty(); });
         auto item = std::move(queue.front());
         queue.pop_front();
+        if (!item.audio.empty()) --queued_audio;
         return item;
     }
 
-    bool drain_media(Input &item) {
+    size_t audio_backlog() const {
         std::lock_guard lock(mutex);
-        if (queue.empty() || queue.front().op != "media") return false;
-        item = std::move(queue.front());
-        queue.pop_front();
-        return true;
+        return queued_audio;
     }
 
     bool interrupted(const Input &item) const { return item.epoch != epoch; }
@@ -468,6 +507,11 @@ class Reader {
         if (op == "audio" || op == "text" || op == "frame") {
             json event = {{"event", "media_in"}, {"kind", op}};
             if (op == "frame") event["display"] = msg.at("display");
+            else {
+                event["epoch"] = msg.at("epoch");
+                event["turn_id"] = msg.at("turn_id");
+                event["source"] = msg.at("source");
+            }
             emit(std::move(event));
         }
         inbox.push(msg);
@@ -518,18 +562,33 @@ bool needs_compaction(llama_pos pos, size_t incoming) {
     return pos > context_limit || incoming > size_t(context_limit - pos);
 }
 
-struct Execution {
-    size_t outstanding = 0;
+struct Turn {
+    uint64_t id;
+    string source, request, completion;
+    bool complete = false;
+    unsigned epoch = 0;
+};
 
-    bool in_flight() const { return outstanding != 0; }
+struct History {
+    std::deque<Turn> turns;
 
-    void dispatch(string_view op) {
-        if (op == "cancel") outstanding = 0;
-        else if (op != "say") ++outstanding;
+    bool in_flight() const {
+        return std::any_of(turns.begin(), turns.end(), [](const Turn &t) { return !t.complete; });
     }
 
-    void finish() {
-        if (in_flight()) --outstanding;
+    bool finish(uint64_t id, const string &source, bool success, unsigned epoch) {
+        auto it = std::find_if(turns.begin(), turns.end(), [&](const Turn &t) {
+            return t.id == id && t.source == source && t.epoch == epoch && !t.complete;
+        });
+        if (it == turns.end()) return false;
+        if (!success) turns.erase(it);
+        else it->complete = true;
+        while (turns.size() > 4 && turns.front().complete) turns.pop_front();
+        return true;
+    }
+
+    void cancel() {
+        turns.erase(std::remove_if(turns.begin(), turns.end(), [](const Turn &t){return !t.complete;}), turns.end());
     }
 };
 
@@ -543,12 +602,14 @@ struct Result {
 
     void parse(const DisplayLayout &layout) {
         heard = extract_heard(raw);
-        if (complete && !heard.empty()) action = parse_action(extract_action(raw), layout);
+        if (complete && (!heard.empty() || raw == "heard(\"\") idle()")) action = parse_action(extract_action(raw), layout);
     }
 
     bool idle_stop(bool in_flight) const {
         return !in_flight && !action.is_null() && (action["op"] == "cancel" || is_idle_guard_word(heard));
     }
+
+    bool typed_action() const { return !action.is_null() && action["op"] != "idle"; }
 };
 
 enum class AudioStep { skip, decode, redecode, commit };
@@ -564,33 +625,44 @@ struct SpeechWindow {
     StrictConfirmation confirmation;
     std::optional<Result> pending;
     VisualEpoch visual_epoch, pending_epoch;
-    string window_state;
+    string window_state = "[windows] none";
     string last_heard;
-    string changed_verb;
-    bool post_cancel_mute = false;
-    bool revalidate_on_pause = false;
-    int silent_idle_chunks = 0;
+    bool post_cancel_mute = false, decoded = false, partial_idle = false, vad_tracked = false;
+    SileroVad &gate;
+    vector<float> preroll;
+    size_t since_decode = 0, quiet = 0, vad_quiet = 0, since_vad_reset = 0;
+    uint64_t turn_id = 0;
+    json window_records;
 
-    explicit SpeechWindow(const DisplayLayout &layout) : layout(layout) {
+    SpeechWindow(const DisplayLayout &layout, SileroVad &vad) : layout(layout), gate(vad) {
+        gate.reset();
         visual_epoch.screen_epoch.resize(layout.names.size());
     }
 
     void discard_pending() {
         confirmation.reset();
         pending.reset();
+        partial_idle = false;
     }
 
     void reset() {
         live_pcm.clear();
         discard_pending();
         last_heard.clear();
-        changed_verb.clear();
-        silent_idle_chunks = 0;
-        post_cancel_mute = false;
-        revalidate_on_pause = false;
+        gate.reset();
+        preroll.clear();
+        since_decode = quiet = vad_quiet = since_vad_reset = turn_id = 0;
+        decoded = vad_tracked = false;
     }
 
-    bool tail_paused() const { return pcm_rms(live_pcm, tail_samples) < silence; }
+    size_t tail_silence() const { return std::max(quiet, vad_tracked ? vad_quiet : size_t{0}); }
+
+    bool tail_paused() const {
+        // Shorten pauses well below the RMS floor, or endpoint via Silero hysteresis on noisy mics.
+        return quiet >= tail_samples || (quiet >= quiet_tail_samples && live_pcm.size() >= quiet &&
+                                         pcm_rms(live_pcm, quiet) < silence / 4) ||
+               (vad_tracked && vad_quiet >= vad_tail_samples);
+    }
 
     bool can_decide(const Input &item) const {
         return item.op == "text" ? !item.text.empty() : item.op == "media" && !live_pcm.empty();
@@ -611,89 +683,32 @@ struct SpeechWindow {
         }
         if (stale) {
             discard_pending();
-            revalidate_on_pause = true;
         }
     }
 
-    static string structural_window_entry(string_view entry) {
-        string out;
-        out.reserve(entry.size());
-        size_t i = 0;
-        while (i < entry.size()) {
-            if (entry[i] == '(') {
-                const auto close = entry.find(')', i + 1);
-                if (close != string_view::npos) {
-                    const auto inner = entry.substr(i + 1, close - i - 1);
-                    if (inner == "focused") {
-                        out.append(entry.substr(i, close - i + 1));
-                    } else if (!out.empty() && out.back() == ' ') {
-                        out.pop_back();
-                    }
-                    i = close + 1;
-                    continue;
-                }
+    void update_windows(const string &windows, const json &records = nullptr) {
+        if (window_state == windows && records == window_records) return;
+        bool changed = true;
+        if (records.is_array() && window_records.is_array() && records.size() == window_records.size() &&
+            pending && (pending->action["op"] == "close" || pending->action["op"] == "focus")) {
+            auto target = normalize_call(pending->action["args"][0].get<string>());
+            bool stable = false;
+            changed = false;
+            for (size_t i = 0; i < records.size(); ++i) {
+                auto before = window_records[i], after = records[i];
+                bool match = target == normalize_call(after.value("handle", "")) ||
+                             target == normalize_call(after.value("app", ""));
+                stable |= match;
+                if (before == after) continue;
+                before.erase("title");
+                after.erase("title");
+                if (before != after || match) changed = true;
             }
-            out.push_back(entry[i++]);
-        }
-        return out;
-    }
-
-    static vector<string_view> split_window_entries(string_view s) {
-        vector<string_view> parts;
-        size_t pos = 0;
-        while (pos <= s.size()) {
-            const auto sep = s.find(" | ", pos);
-            if (sep == string_view::npos) {
-                parts.push_back(s.substr(pos));
-                break;
-            }
-            parts.push_back(s.substr(pos, sep - pos));
-            pos = sep + 3;
-        }
-        return parts;
-    }
-
-    static bool target_mentions_entry(const string &target, string_view entry) {
-        const string low_t = normalize_call(target);
-        const string low_e = normalize_call(entry);
-        if (low_t.empty()) return true;
-        if (low_e.find(low_t) != string::npos) return true;
-        size_t start = 0;
-        while (start < low_t.size()) {
-            while (start < low_t.size() && !std::isalnum(static_cast<unsigned char>(low_t[start]))) ++start;
-            size_t end = start;
-            while (end < low_t.size() && std::isalnum(static_cast<unsigned char>(low_t[end]))) ++end;
-            if (end - start >= 3 && low_e.find(low_t.substr(start, end - start)) != string::npos) return true;
-            start = end;
-        }
-        return false;
-    }
-
-    void update_windows(const string &windows) {
-        if (windows == window_state) return;
-        const auto prev = split_window_entries(window_state);
-        const auto next = split_window_entries(windows);
-        bool structural = prev.size() != next.size();
-        bool pending_title_hit = false;
-        const bool check_title_only =
-            !structural && pending && (pending->action.at("op") == "close" || pending->action.at("op") == "focus");
-        const string pending_target =
-            check_title_only && !pending->action.at("args").empty() ? pending->action.at("args")[0].get<string>() : "";
-        if (!structural) {
-            for (size_t i = 0; i < prev.size(); ++i) {
-                if (prev[i] == next[i]) continue;
-                if (structural_window_entry(prev[i]) != structural_window_entry(next[i])) {
-                    structural = true;
-                    break;
-                }
-                if (check_title_only &&
-                    (target_mentions_entry(pending_target, prev[i]) || target_mentions_entry(pending_target, next[i]))) {
-                    pending_title_hit = true;
-                }
-            }
+            changed |= !stable;
         }
         window_state = windows;
-        if (structural || !check_title_only || pending_title_hit) {
+        window_records = records;
+        if (changed) {
             ++visual_epoch.window_epoch;
             validate_pending();
         }
@@ -704,47 +719,69 @@ struct SpeechWindow {
         validate_pending();
     }
 
-    AudioStep append(const vector<float> &slice, float slice_rms) {
+    AudioStep append(const vector<float> &slice, float rms, uint64_t id, size_t chunk, size_t backlog = 0) {
+        require(slice.size() == SileroVad::frame, "invalid speech frame");
+        quiet = rms < silence ? quiet + slice.size() : 0;
         if (post_cancel_mute) {
-            if (slice_rms < silence) post_cancel_mute = false;
+            if (vad_tracked) vad_quiet = gate.track(slice.data()) < vad_offset_prob ? vad_quiet + slice.size() : 0;
+            if (tail_paused()) { post_cancel_mute = false; reset(); }
             return AudioStep::skip;
         }
-        append_audio(live_pcm, slice);
-        if (pcm_rms(live_pcm) < silence) {
-            reset();
-            return AudioStep::skip;
-        }
-        if (slice_rms < silence) {
-            if (!tail_paused()) return AudioStep::skip;
-            validate_pending();
-            if (pending) return AudioStep::commit;
-            if (revalidate_on_pause) {
-                revalidate_on_pause = false;
-                return AudioStep::redecode;
+        if (!turn_id) {
+            since_vad_reset += slice.size();
+            // Refresh Silero's LSTM periodically during quiet so long idle noise cannot saturate it.
+            if (quiet >= input_rate && since_vad_reset >= 5 * input_rate) {
+                gate.reset();
+                since_vad_reset = 0;
             }
-            if (++silent_idle_chunks >= 2) reset();
-            return AudioStep::skip;
+            append_audio(preroll, slice, preroll_samples);
+            if (!gate.push(slice.data(), id)) return AudioStep::skip;
+            turn_id = gate.onset;
+            vad_tracked = true;
+            live_pcm.swap(preroll);
+            since_decode = live_pcm.size();
+            quiet = vad_quiet = 0;
+        } else {
+            append_audio(live_pcm, slice);
+            since_decode += slice.size();
+            if (vad_tracked) vad_quiet = gate.track(slice.data()) < vad_offset_prob ? vad_quiet + slice.size() : 0;
         }
-        silent_idle_chunks = 0;
-        return AudioStep::decode;
+        const size_t tail = tail_silence();
+        if (tail_paused()) {
+            validate_pending();
+            if (pending && confirmation.count >= std::max(2,confirmation.required) && since_decode <= tail)
+                return AudioStep::commit;
+            return AudioStep::redecode;
+        }
+        // Defer speculative mid-utterance decodes while newer audio is already queued so processing stays real-time.
+        if (backlog >= 4) return AudioStep::skip;
+        if ((!decoded && (since_decode >= chunk || tail >= 1600)) || (since_decode >= chunk && tail < 1600)) {
+            decoded = true;
+            since_decode = 0;
+            return AudioStep::decode;
+        }
+        return AudioStep::skip;
+    }
+
+    bool retry_endpoint(const Result &result) const {
+        if (!tail_paused() || result.action.is_null() || result.action["op"] != "scroll") return false;
+        if (!(result.margin >= 2.0f && result.margin > confirmation.cutoff)) return false;
+        // Also re-confirm when a mid-speech scroll direction is revised once the utterance finishes.
+        const bool revised_scroll = pending && !pending->action.is_null() && pending->action["op"] == "scroll" &&
+                                    pending->action.at("call") != result.action.at("call");
+        return partial_idle || revised_scroll;
     }
 
     bool confirm(const Result &result, bool immediate) {
-        // A changed verb needs another decode before silence can commit it.
-        const auto verb = result.action.is_null() ? "" : result.action.at("op").get<string>();
-        const bool changed = !immediate && !verb.empty() &&
-                             ((pending && pending->action["op"] != verb) ||
-                              (!changed_verb.empty() && changed_verb != verb));
-        pending.reset();
-        revalidate_on_pause = changed;
-        if (changed) {
-            changed_verb = verb;
-            confirmation.reset();
+        if (!result.action.is_null() && result.action["op"] == "say" &&
+            (!(result.margin >= 4.5f) || is_empty_filler_reply(result.action["args"][0].get_ref<const string &>()))) {
+            discard_pending();
             return false;
         }
-        changed_verb.clear();
+        partial_idle = !tail_paused() && !result.action.is_null() && result.action["op"] == "idle";
         const auto call = result.action.is_null() ? "" : result.action.at("call").get<string>();
-        if (confirmation.accept(call, result.heard, result.margin, immediate, tail_paused())) return true;
+        if (confirmation.accept(call, result.margin, immediate, tail_paused())) return true;
+        pending.reset();
         if (confirmation.count) {
             pending = result;
             pending_epoch = visual_epoch;
@@ -753,7 +790,19 @@ struct SpeechWindow {
     }
 
     void finish(bool cancelled, float slice_rms) {
-        const bool absorb = post_cancel_mute || (cancelled && slice_rms >= silence);
+        const bool had_vad = vad_tracked;
+        const bool absorb = post_cancel_mute ||
+                            (cancelled && (slice_rms >= silence || (had_vad && gate.probability() >= vad_offset_prob)));
+        if (absorb && had_vad) {
+            live_pcm.clear();
+            discard_pending();
+            last_heard.clear();
+            preroll.clear();
+            since_decode = quiet = vad_quiet = since_vad_reset = turn_id = 0;
+            decoded = false;
+            post_cancel_mute = true;
+            return;
+        }
         reset();
         post_cancel_mute = absorb;
     }
@@ -765,8 +814,21 @@ struct SpeechWindow {
     }
 };
 
-string turn_state(const string &windows, bool in_flight) {
-    return (windows.empty() ? "" : windows + "\n") + (in_flight ? "[state: running]\n" : "[state: idle]\n");
+string typed_prefix(const string &text) {
+    require(!text.empty(), "empty typed request");
+    return "heard(" + json(text).dump() + ") ";
+}
+
+string typed_request(const string &text) {
+    return "[typed user request: execute the command or answer the question in its language]\n" + text + "\n";
+}
+
+string turn_state(const string &windows, bool in_flight, time_t now = time(nullptr)) {
+    tm local{};
+    char clock[6];
+    require(localtime_r(&now, &local) && strftime(clock, sizeof clock, "%H:%M", &local), "local time unavailable");
+    return (windows.empty() ? "" : windows + "\n") + "[time] " + clock +
+           (in_flight ? "\n[state: running]\n" : "\n[state: idle]\n");
 }
 
 // Qwen's M-RoPE images occupy more KV cells than their position span.
@@ -782,7 +844,7 @@ class Engine {
     llama_memory_t mem;
     const llama_vocab *vocab;
     llama_batch_ext_ptr batch;
-    llama_sampler_ptr grammar_sampler;
+    llama_sampler_ptr grammar_sampler, text_sampler;
     vector<llama_token_data> candidates;
     Tokens blocked, prefix, user, model, running;
     llama_pos pos = 0;
@@ -791,11 +853,21 @@ class Engine {
     vector<int> tail_slots;
     vector<string> screens;
     vector<Mark> screen_start;
-    std::deque<string> history;
+    vector<size_t> screen_tokens;
+    History history;
+    uint64_t current_id = 0;
+    unsigned current_epoch = 0;
+    string source;
+
+    void send(json event) {
+        event["turn_id"] = current_id;
+        event["epoch"] = current_epoch;
+        event["source"] = source;
+        emit(std::move(event));
+    }
     SpeechWindow speech;
     bool listening = false;
     bool reasoning = false;
-    Execution execution;
     bool trace = read_env("FREEDOM_DIVE_OMNI_TRACE", "FREEFALL_OMNI_TRACE") != nullptr &&
                  string_view(read_env("FREEDOM_DIVE_OMNI_TRACE", "FREEFALL_OMNI_TRACE")) == "1";
 
@@ -852,6 +924,7 @@ class Engine {
         auto chunks = prepare(bitmap.get(), layout.names[i] + ":");
         const size_t tokens = mtmd_helper_get_n_tokens(chunks.get());
         if (!replay) reserve(tokens, i);
+        screen_tokens[i] = tokens;
         screen_start[i] = {pos, extra};
         evaluate(0, pos, chunks.get());
         const size_t span = pos - screen_start[i].pos;
@@ -892,16 +965,27 @@ class Engine {
         tail_slots.push_back(i);
     }
 
-    void rebuild(int replacing) {
+    void rebuild(int replacing, size_t incoming = 0) {
+        if (trace) std::fprintf(stderr,"[omni] rebuild epoch=%u turn=%llu history=%zu pos=%d\n",
+                                current_epoch, (unsigned long long)current_id, history.turns.size(), pos);
         llama_memory_clear(mem, true);
         tail_slots.clear();
         std::fill(screen_start.begin(), screen_start.end(), Mark{});
         extra = 0;
         pos = 0;
         feed(0, pos, prefix);
-        for (auto &line : history) {
-            feed(0, pos, tokenize(line + "\n"));
+        size_t used = prefix.size() + incoming;
+        for (int i = 0; i < int(screens.size()); ++i)
+            if (i != replacing) used += screen_tokens[i];
+        auto first = history.turns.end();
+        for (auto it = history.turns.rbegin(); it != history.turns.rend(); ++it) {
+            if (!it->complete) continue;
+            used += tokenize(it->request).size() + model.size() + tokenize(it->completion).size() + user.size();
+            if (used > context_limit) break;
+            first = std::prev(it.base());
         }
+        for (auto it = first; it != history.turns.end(); ++it)
+            if (it->complete) write_turn(*it);
         media_base = {pos, extra};
         for (int i = 0; i < int(screens.size()); ++i)
             if (i != replacing && !screens[i].empty()) {
@@ -914,24 +998,26 @@ class Engine {
         if (!needs_compaction(pos, extra + incoming)) return;
         llama_synchronize(ctx);
         // M-RoPE cannot shift positions. Replay complete turns and the latest displays.
-        rebuild(replacing);
+        rebuild(replacing, incoming);
         require(!needs_compaction(pos, extra + incoming), "input too large for rolling context");
     }
 
-    void remember(string line) {
-        history.push_back(std::move(line));
-        if (history.size() > 4) history.pop_front();
+    void write_turn(const Turn &turn) {
+        feed(0, pos, tokenize(turn.request));
+        feed(0, pos, model);
+        feed(0, pos, tokenize(turn.completion));
+        feed(0, pos, user);
     }
 
     void set_listening(bool active) {
         if (listening == active) return;
         listening = active;
-        emit({{"event", "listening"}, {"active", active}});
+        send({{"event", "listening"}, {"active", active}});
     }
 
     void ingested(const string &kind, llama_pos cursor) {
         llama_synchronize(ctx);
-        emit({{"event", "ingest_done"}, {"kind", kind}, {"n", cursor}});
+        send({{"event", "ingest_done"}, {"kind", kind}, {"n", cursor}});
     }
 
     llama_token choose(llama_sampler *sampler, float *margin) {
@@ -963,10 +1049,14 @@ class Engine {
         return selected;
     }
 
-    Result generate(llama_pos &cursor, const Input &item, const Inbox &inbox) {
+    Result generate(llama_pos &cursor, const Input &item, const Inbox &inbox, const Tokens &prefill) {
         Result result;
-        feed(1, cursor, model, true);
-        auto *sampler = grammar_sampler.get();
+        feed(1, cursor, model, prefill.empty());
+        if (!prefill.empty()) {
+            result.raw = typed_prefix(item.text);
+            feed(1, cursor, prefill, true);
+        }
+        auto *sampler = prefill.empty() ? grammar_sampler.get() : text_sampler.get();
         llama_sampler_reset(sampler);
         for (int i = 0; i < token_limit && !inbox.interrupted(item); ++i) {
             // The first token is forced by heard(...); score the actual action choice.
@@ -991,45 +1081,49 @@ class Engine {
 
     void heard(const Result &result, bool final) {
         auto event = speech.feedback(result.heard, final);
-        if (!event.is_null()) emit(std::move(event));
+        if (!event.is_null()) send(std::move(event));
     }
 
     void dispatch(Result result, const Input &item, const Inbox &inbox, float slice_rms) {
         auto &action = result.action;
         const bool cancelled = action["op"] == "cancel";
-        execution.dispatch(action["op"].get_ref<const string &>());
-        const bool in_flight = execution.in_flight();
-        feed(0, pos, user);
-        if (in_flight) feed(0, pos, running);
-        media_base = {pos, extra};
-        tail_slots.clear();
-        remember((in_flight ? "[dispatched] " : "[model] ") + result.raw);
         if (inbox.interrupted(item)) return;
-        emit({{"event", "first_token"}, {"token", result.ids.front()}, {"margin", result.margin},
+        // Conversational say() changes no desktop state; excluding it avoids cross-turn language bleed.
+        if (!cancelled && action["op"] != "say") {
+            const string text = item.op == "text" ? item.text : result.heard;
+            Turn turn{current_id, source, speech.window_state + "\n[user] " + text + "\n",
+                      result.raw, false, current_epoch};
+            history.turns.push_back(std::move(turn));
+        }
+        if (inbox.interrupted(item)) return;
+        const bool in_flight = history.in_flight();
+        send({{"event", "first_token"}, {"token", result.ids.front()}, {"margin", result.margin},
               {"ts_ms", result.first_ts}});
-        heard(result, true);
-        speech.finish(cancelled, slice_rms);
-        set_listening(false);
-        if (in_flight && !reasoning) emit({{"event", "reasoning"}});
+        if (item.op == "media") {
+            heard(result, true);
+            speech.finish(cancelled, slice_rms);
+            set_listening(false);
+        }
+        if (in_flight && !reasoning) send({{"event", "reasoning"}});
         reasoning = in_flight;
         action["margin"] = result.margin;
         action["source"] = item.op;
-        emit(std::move(action));
+        send(std::move(action));
     }
 
-    void decide(const Input &item, const Inbox &inbox, float slice_rms = 0) {
-        if (!speech.can_decide(item)) return;
+    Result decode(const Input &item, const Inbox &inbox, size_t trim_silence = 0) {
         const bool typed = item.op == "text";
         mtmd::input_chunks_ptr audio;
         Tokens text;
-        const bool in_flight = execution.in_flight();
+        const bool in_flight = history.in_flight();
         const auto state_ids = tokenize(turn_state(speech.window_state, in_flight));
         if (typed)
-            text = tokenize(item.text + "\n");
+            text = tokenize(typed_request(item.text));
         else
-            audio = prepare(audio_bitmap(speech.live_pcm, mtmd_get_audio_sample_rate(mm)).get(), "");
+            audio = prepare(audio_bitmap(speech.live_pcm, mtmd_get_audio_sample_rate(mm), trim_silence).get(), "");
         const size_t count = state_ids.size() + text.size() + (audio ? mtmd_helper_get_n_tokens(audio.get()) : 0);
-        reserve(count + model.size() + token_limit + user.size() + running.size());
+        const auto prefill = typed ? tokenize(typed_prefix(item.text)) : Tokens{};
+        reserve(count + model.size() + prefill.size() + token_limit + user.size() + running.size());
         llama_pos cursor = pos;
         llama_memory_seq_cp(mem, 0, 1, 0, pos);
         require(llama_memory_seq_pos_max(mem, 1) == pos - 1, "KV fork failed");
@@ -1039,106 +1133,93 @@ class Engine {
         else
             evaluate(1, cursor, audio.get());
         ingested(typed ? "text" : "audio", cursor);
-        auto result = generate(cursor, item, inbox);
+        auto result = generate(cursor, item, inbox, prefill);
         require(llama_memory_seq_pos_max(mem, 0) == pos - 1 && llama_memory_seq_pos_max(mem, 1) == cursor - 1,
                 "KV fork isolation failed");
-        const bool idle_stop = result.idle_stop(in_flight);
-        const bool immediate = !idle_stop &&
-                               (typed || (in_flight && !result.action.is_null() && result.action["op"] == "cancel"));
-        const bool commit = !idle_stop && !inbox.interrupted(item) && speech.confirm(result, immediate);
-        if (trace) {
-            std::fprintf(stderr, "[omni] op=%s pcm=%zums rms=%.4f margin=%.2f complete=%d commit=%d raw=%s\n",
-                         typed ? "text" : "audio", speech.live_pcm.size() * 1000 / input_rate,
-                         slice_rms, result.margin, int(result.complete), int(commit), result.raw.c_str());
-            std::fflush(stderr);
-        }
-        if (commit) {
-            llama_memory_seq_cp(mem, 1, 0, pos, cursor);
-            pos = cursor;
-        }
         require(llama_memory_seq_rm(mem, 1, 0, -1) && llama_memory_seq_pos_max(mem, 1) == -1 &&
                     llama_memory_seq_pos_max(mem, 0) == pos - 1,
                 "KV resolution failed");
+        return result;
+    }
+
+    void decide(const Input &item, const Inbox &inbox, float slice_rms = 0) {
+        if (!speech.can_decide(item)) return;
+        const bool typed = item.op == "text";
+        const bool in_flight = history.in_flight();
+        auto result = decode(item, inbox);
         if (inbox.interrupted(item)) return;
-        if (idle_stop) {
-            speech.finish(true, typed ? 0.0f : slice_rms);
-            set_listening(false);
-        } else if (commit) {
+        const bool idle_stop = result.idle_stop(in_flight);
+        const bool immediate = in_flight && !result.action.is_null() && result.action["op"] == "cancel";
+        const bool retry = !typed && speech.retry_endpoint(result);
+        bool commit = !idle_stop && (typed ? result.typed_action() : speech.confirm(result, immediate));
+        if (!commit && !idle_stop && retry && !inbox.interrupted(item)) {
+            // Confirm the same scroll with all speech intact and a shorter silent tail.
+            const size_t tail = speech.tail_silence();
+            const size_t keep = input_rate * 80 / 1000;
+            const size_t trim = tail > keep && tail - keep < speech.live_pcm.size() ? tail - keep : 0;
+            result = decode(item, inbox, trim);
+            commit = !result.idle_stop(in_flight) && result.margin >= 2.0f && speech.confirm(result, false);
+        }
+        if (trace) {
+            std::fprintf(stderr, "[omni] epoch=%u turn=%llu op=%s pcm=%zums rms=%.4f margin=%.2f complete=%d commit=%d raw=%s\n",
+                         current_epoch, (unsigned long long)current_id, typed ? "text" : "audio", speech.live_pcm.size() * 1000 / input_rate,
+                         slice_rms, result.margin, int(result.complete), int(commit), result.raw.c_str());
+            std::fflush(stderr);
+        }
+        if (inbox.interrupted(item)) return;
+        if (commit) {
             dispatch(std::move(result), item, inbox, slice_rms);
             return;
-        } else {
-            heard(result, false);
         }
-        if (typed) {
+        if (!typed && !idle_stop) heard(result, false);
+        if (typed || idle_stop || speech.tail_paused()) {
+            if (!typed) {
+                set_listening(false);
+                speech.finish(idle_stop, slice_rms);
+            }
             reasoning = in_flight;
             auto idle = parse_action("idle()", layout);
-            idle["source"] = "text";
-            emit(std::move(idle));
+            send(std::move(idle));
         }
     }
 
     void process_audio(const Input &item, const Inbox &inbox) {
-        float latest_speech = 0;
-        for (const auto &slice : item.audio) {
-            if (inbox.interrupted(item)) return;
-            const float rms = pcm_rms(slice);
-            if (rms < silence && latest_speech >= silence) {
-                decide(item, inbox, latest_speech);
-                latest_speech = 0;
-                if (inbox.interrupted(item)) return;
-            }
-            const auto step = speech.append(slice, rms);
-            set_listening(!speech.live_pcm.empty());
-            if (step == AudioStep::decode) {
-                latest_speech = rms;
-            } else if (step == AudioStep::redecode) {
-                decide(item, inbox, rms);
-                latest_speech = 0;
-            } else if (step == AudioStep::commit) {
-                // The speech fork is gone. Replay its generated tokens, never the trailing silence.
-                auto pending = std::move(*speech.pending);
-                speech.discard_pending();
-                if (pending.idle_stop(execution.in_flight())) {
-                    speech.finish(true, rms);
-                    set_listening(false);
-                    continue;
-                }
-                reserve(model.size() + pending.ids.size() + user.size() + running.size());
-                feed(0, pos, model);
-                feed(0, pos, pending.ids);
-                dispatch(std::move(pending), item, inbox, rms);
-            }
+        if (item.audio.empty() || inbox.interrupted(item)) return;
+        const auto rms = pcm_rms(item.audio);
+        const auto step = speech.append(item.audio, rms, item.turn_id, item.chunk, inbox.audio_backlog());
+        if (!speech.turn_id) return;
+        current_id = speech.turn_id;
+        source = "media";
+        set_listening(true);
+        if (step == AudioStep::commit) {
+            auto pending = std::move(*speech.pending);
+            dispatch(std::move(pending), item, inbox, rms);
+        } else if (step != AudioStep::skip) {
+            decide(item, inbox, rms);
         }
-        if (latest_speech >= silence && !inbox.interrupted(item)) decide(item, inbox, latest_speech);
     }
 
     void media(Input &item, Inbox &inbox) {
-        // Drain once after image prefill, without starving audio during constant screen changes.
-        for (int pass = 0; pass < 2; ++pass) {
-            for (int i = 0; i < int(screens.size()); ++i) {
-                auto &jpeg = item.frames[i];
-                if (jpeg.empty()) continue;
-                if (jpeg != screens[i]) {
-                    update_screen(i, jpeg);
-                    screens[i] = std::move(jpeg);
-                }
-                ingested("frame", pos);
+        for (int i = 0; i < int(screens.size()); ++i) {
+            auto &jpeg = item.frames[i];
+            if (jpeg.empty()) continue;
+            if (jpeg != screens[i]) {
+                update_screen(i, jpeg);
+                screens[i] = std::move(jpeg);
             }
-            Input next;
-            if (pass || !inbox.drain_media(next)) break;
-            item.frames = std::move(next.frames);
-            for (auto &slice : next.audio) item.audio.push_back(std::move(slice));
+            ingested("frame", pos);
         }
         process_audio(item, inbox);
     }
 
 public:
-    Engine(llama_context *ctx, mtmd_context *mm, const DisplayLayout &layout)
+    Engine(llama_context *ctx, mtmd_context *mm, const DisplayLayout &layout, SileroVad &vad)
         : layout(layout), ctx(ctx), mm(mm), mem(llama_get_memory(ctx)), vocab(llama_model_get_vocab(llama_get_model(ctx))),
           batch(llama_batch_ext_init(ctx)), grammar_sampler(llama_sampler_init_grammar(vocab, layout.grammar.c_str(), "root")),
+          text_sampler(llama_sampler_init_grammar(vocab, layout.grammar.c_str(), "act")),
           candidates(llama_vocab_n_tokens(vocab)), screens(layout.names.size()), screen_start(layout.names.size()),
-          speech(layout) {
-        require(batch && mem && grammar_sampler && mtmd_support_vision(mm) && mtmd_support_audio(mm) &&
+          screen_tokens(layout.names.size()), speech(layout, vad) {
+        require(batch && mem && grammar_sampler && text_sampler && mtmd_support_vision(mm) && mtmd_support_audio(mm) &&
                     mtmd_get_audio_sample_rate(mm) > 0,
                 "missing grammar, memory, vision or audio support");
         speech.confirmation = StrictConfirmation(setting("FREEDOM_DIVE_OMNI_MARGIN", "FREEFALL_OMNI_MARGIN", 0.0f),
@@ -1158,31 +1239,24 @@ public:
         const auto &op = item.op;
         if (op == "error") throw std::runtime_error(item.text);
         if (op == "state") {
-            speech.update_windows(item.text);
-            if (trace) std::fprintf(stderr, "[omni] state=%s\n", item.text.c_str());
+            speech.update_windows(item.text, item.windows);
             return;
         }
+        if (inbox.interrupted(item)) return;
+        current_epoch = item.epoch;
+        current_id = item.turn_id;
+        source = op == "note" ? item.source : op;
         if (op == "note" || op == "cancel") {
-            string note = item.text;
             if (op == "cancel") {
-                execution = {};
+                history.cancel();
                 speech.reset();
-                set_listening(false);
-                note = "[cancelled]";
+                listening = false;
+            } else if (!history.finish(item.turn_id, item.source, item.text == "[done]", item.epoch)) {
+                return;
             }
-            auto ids = tokenize(note + "\n");
-            reserve(ids.size());
-            feed(0, pos, ids);
-            media_base = {pos, extra};
-            tail_slots.clear();
-            execution.finish();
-            reasoning = execution.in_flight();
-            remember(note);
+            rebuild(-1);
+            reasoning = history.in_flight();
             ingested(op, pos);
-            if (note.rfind("[done]", 0) == 0 && !inbox.interrupted(item)) {
-                Input next;
-                if (inbox.drain_media(next)) media(next, inbox);
-            }
             return;
         }
         require(op == "media" || op == "text", "unknown operation " + op);
@@ -1190,16 +1264,16 @@ public:
         if (op == "media") {
             media(item, inbox);
         } else {
-            if (!reasoning) emit({{"event", "reasoning"}});
+            if (!reasoning) send({{"event", "reasoning"}});
             reasoning = true;
             decide(item, inbox);
         }
     }
 };
 
-bool accepts(const char *grammar, const string &call) {
+bool accepts(const char *grammar, const string &call, const char *root = "root") {
     std::unique_ptr<llama_grammar, decltype(&llama_grammar_free_impl)> g(
-        llama_grammar_init_impl(nullptr, grammar, "root", false, nullptr, 0, nullptr, 0), llama_grammar_free_impl);
+        llama_grammar_init_impl(nullptr, grammar, root, false, nullptr, 0, nullptr, 0), llama_grammar_free_impl);
     require(bool(g), "GBNF parse failed");
     for (unsigned char ch : call) {
         llama_grammar_accept(g.get(), ch);
@@ -1215,8 +1289,49 @@ std::filesystem::path backend_directory() {
     return std::filesystem::canonical(info.dli_fname).parent_path();
 }
 
-void check_layout(const string &spec) {
+string vad_file() {
+    std::filesystem::path path;
+    if (const char *override_path = std::getenv("FREEDOM_DIVE_VAD_MODEL"); override_path && *override_path) {
+        path = override_path;
+    } else {
+        const char *home = std::getenv("HOME");
+        require(home && *home, "Set HOME or FREEDOM_DIVE_VAD_MODEL for Silero VAD");
+        const auto file = "freedom-dive/models/vad/ggml-silero-v5.1.2.bin";
+        path = std::filesystem::path(home) / ".local/share" / file;
+        if (!std::filesystem::exists(path)) path = std::filesystem::path(home) / ".cache" / file;
+    }
+    require(std::filesystem::is_regular_file(path), "Missing Silero VAD model " + path.string() +
+            ". Run scripts/install.sh or set FREEDOM_DIVE_VAD_MODEL.");
+    return path;
+}
+
+// Self-tests must not probe GPU plugins in multi-backend llama.cpp builds.
+void load_cpu_backend() {
+    if (ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU)) return;
+    auto best = backend_directory() / "libggml-cpu.so";
+    int score = 0;
+    for (const auto &entry : std::filesystem::directory_iterator(backend_directory())) {
+        const auto &path = entry.path();
+        if (path.filename().string().rfind("libggml-cpu-", 0) || path.extension() != ".so") continue;
+        if (auto *lib = dlopen(path.c_str(), RTLD_LOCAL | RTLD_LAZY)) {
+            auto rank = reinterpret_cast<int (*)()>(dlsym(lib, "ggml_backend_score"));
+            const int value = rank ? rank() : 0;
+            if (value > score) { best = path; score = value; }
+            dlclose(lib);
+        }
+    }
+    require(ggml_backend_load(best.c_str()), "cannot load ggml CPU backend");
+}
+
+void check_layout(const string &spec, SileroVad &vad) {
     const DisplayLayout layout(spec);
+    require(layout.prompt.find("THIS current utterance ONLY") != string::npos &&
+            layout.prompt.find("NEVER inherit the language") != string::npos &&
+            layout.prompt.find("ALWAYS emit click(disp, \"X\")") != string::npos &&
+            layout.prompt.find("NEVER substitute \"address bar\"") != string::npos &&
+            layout.prompt.find("Rhetorical questions") != string::npos &&
+            layout.prompt.find("not addressing the desktop assistant MUST output idle()") != string::npos,
+            "missing current-turn, named-label or background speech rule");
     if (spec == "upper,lower") {
         require(layout.prompt == system_prompt_cot && layout.grammar == grammar_cot, "stacked prompt or grammar");
     } else {
@@ -1246,7 +1361,7 @@ void check_layout(const string &spec) {
     for (const auto &name : layout.names)
         inbox.push({{"op", "frame"}, {"display", name}, {"jpeg_b64", base64::encode(name)}});
     require(inbox.pop().frames == layout.names, "independent latest frame per display");
-    SpeechWindow speech(layout);
+    SpeechWindow speech(layout, vad);
     for (size_t i = 0; i < layout.names.size(); ++i) {
         Result result;
         result.action = parse_action("click(" + layout.names[i] + ", \"A\")", layout);
@@ -1264,9 +1379,44 @@ void check_layout(const string &spec) {
     std::printf("PASS %s prompt, grammar, actions, coalescing, pending validation and KV bounds\n", spec.c_str());
 }
 
-void self_test(const string &path) {
+void check_audio_backlog(const DisplayLayout &layout) {
+    Inbox inbox(layout);
+    const string block = base64::encode(string(2 * SileroVad::frame, '\0'));
+    auto audio = [&](uint64_t id) {
+        inbox.push({{"op","audio"},{"epoch",1},{"turn_id",id},{"pcm_b64",block}});
+    };
+    inbox.push({{"op","cancel"},{"epoch",1}});
+    inbox.push({{"op","state"},{"text","windows"}});
+    for (int i = 1; i <= 500; ++i) audio(i);
+    require(inbox.pop().op == "cancel" && inbox.pop().text == "windows", "control messages counted as audio");
+    for (int i = 1; i <= 500; ++i) require(inbox.pop().turn_id == uint64_t(i), "premature audio eviction");
+
+    audio(501);
+    inbox.push({{"op","frame"},{"display","lower"},{"jpeg_b64",base64::encode("screen")}});
+    inbox.push({{"op","text"},{"text","keep"},{"epoch",1},{"turn_id",502}});
+    for (int i = 503; i <= 1152; ++i) {
+        audio(i);
+        if (i == 600) inbox.push({{"op","frame"},{"display","upper"},{"jpeg_b64",base64::encode("new")}});
+        if (i == 900) inbox.push({{"op","note"},{"source","text"},{"text","done"},{"epoch",1},{"turn_id",502}});
+    }
+    inbox.push({{"op","cancel"},{"epoch",2}});
+    inbox.push({{"op","close"}});
+    auto screen = inbox.pop();
+    require(screen.audio.empty() && screen.frames[1] == "screen" && inbox.pop().text == "keep",
+            "eviction crossed a text boundary");
+    for (int i = 653; i <= 1152; ++i) {
+        auto item = inbox.pop();
+        require(item.audio.size() == SileroVad::frame && item.turn_id == uint64_t(i), "incorrect audio backlog");
+        if (i == 653) require(item.frames[0] == "new", "lost coalesced frame");
+        if (i == 900) require(inbox.pop().text == "done", "lost outcome");
+    }
+    require(inbox.pop().op == "cancel" && inbox.pop().op == "close", "lost cancellation or shutdown");
+    std::puts("PASS 13 s audio backlog keeps the latest 500 frames, screen updates and controls");
+}
+
+void self_test(const string &path, SileroVad &vad) {
     require(std::filesystem::is_directory(backend_directory()), "missing ggml backend directory");
-    for (auto spec : {"upper,lower", "left,right", "primary"}) check_layout(spec);
+    for (auto spec : {"upper,lower", "left,right", "primary"}) check_layout(spec, vad);
     const DisplayLayout layout;
     auto allowed = [](const string &call) { return accepts(grammar_cot, "heard(\"test\") " + call); };
     auto check = [&](const string &call, const string &op, const json &display, const vector<string> &args) {
@@ -1308,7 +1458,7 @@ void self_test(const string &path) {
     require(accepts(grammar_cot, escaped) && extract_heard(escaped) == "say \"ok\") cancel()\nnow" &&
                 extract_action(escaped) == "say(\"ok\")", "escaped heard text");
     require(!accepts(grammar_cot, "idle()") && accepts(grammar_cot, "heard(\"stop\") cancel()") &&
-                !accepts(grammar_cot, "heard(\"\") idle()") && extract_action("heard(\"unfinished").empty(),
+                accepts(grammar_cot, "heard(\"\") idle()") && !accepts(grammar_cot, "heard(\"\") press(\"space\")") && extract_action("heard(\"unfinished").empty(),
             "require complete heard prefix");
     Result guard;
     for (auto call : {"focus(\"upper\")", "click(upper, \"button\")"}) {
@@ -1326,20 +1476,29 @@ void self_test(const string &path) {
             "separate heard text from a missing or malformed action");
     for (string bad : {"scroll(upper, \"list\", \"left\")", "scroll(lower, \"a\", \"b\", \"up\")", "scroll(lower, \"\", \"up\")"})
         require(!allowed(bad) && parse_action(bad, layout).is_null(), "invalid scroll accepted");
-    require(token_limit == 96 && turn_state("", false) == "[state: idle]\n" &&
-                turn_state("[windows] kitty", true) == "[windows] kitty\n[state: running]\n", "turn formatting");
-    Execution queue;
-    queue.dispatch("click");
-    queue.dispatch("press");
-    queue.finish();
-    queue.dispatch("say");
-    require(queue.in_flight(), "keep queued actions cancellable");
-    queue.finish();
-    require(!queue.in_flight(), "last result returns to idle");
-    queue.dispatch("click");
-    queue.dispatch("cancel");
-    queue.finish();
-    require(!queue.in_flight(), "cancel discards stale completion");
+    const time_t minute = time(nullptr) / 60 * 60;
+    const auto header = turn_state("[windows] kitty", true, minute);
+    require(token_limit == 96 && header.find("[windows] kitty\n[time] ") == 0 &&
+            header.find("\n[state: running]\n") != string::npos &&
+            header == turn_state("[windows] kitty", true, minute + 59) &&
+            header != turn_state("[windows] kitty", true, minute + 60), "turn clock");
+    for (string text : {"Press Space", "Scrivi \"ciao\"", "a\\b\nc", "È tardi?"}) {
+        auto prefix = typed_prefix(text);
+        require(typed_request(text).find("\n" + text + "\n") != string::npos &&
+                extract_heard(prefix) == text && extract_action(prefix + "idle()") == "idle()" &&
+                accepts(grammar_cot, "idle()", "act") && accepts(grammar_cot, "press(\"space\")", "act") &&
+                !accepts(grammar_cot, "heard(\"\") idle()", "act"), "typed transcript or action grammar");
+    }
+    History history;
+    history.turns.push_back({1, "media", "[windows] old\n[user] scroll down\n", "scroll"});
+    history.turns.push_back({2, "text", "[windows] new\n[user] press enter\n", "press"});
+    require(!history.finish(2, "text", true, 9) && !history.finish(2, "media", true, 0) && history.finish(2, "text", true, 0) &&
+            !history.finish(2, "text", true, 0) && history.in_flight(), "keyed outcomes");
+    require(history.finish(1, "media", false, 0) && history.turns.size() == 1 &&
+            history.turns.front().id == 2 && !history.in_flight(), "remove failed turn");
+    history.turns.push_back({3, "text", "partial", "partial"});
+    history.cancel();
+    require(history.turns.size() == 1 && !history.finish(3, "text", true, 0), "cancel tentative history");
     std::puts("PASS idle/running GBNF, heard, actions, both scroll forms, NDJSON, outcomes and token limits");
 
     const string bytes("\x00\x80\x00\x00\xff\x7f\x00\xc0", 8);
@@ -1361,188 +1520,343 @@ void self_test(const string &path) {
     append_audio(live, pcm);
     require(live.size() == 160000 && std::equal(pcm.begin(), pcm.end(), live.end() - pcm.size()), "audio cap");
     std::puts("PASS base64, PCM16LE, streaming resampler and 10 s audio cap");
+    check_audio_backlog(layout);
 
     Inbox q(layout);
-    for (string frame : {"first", "latest"}) {
-        for (const auto &display : layout.names)
-            q.push({{"op", "frame"}, {"display", display}, {"jpeg_b64", base64::encode(frame)}});
-        q.push({{"op", "audio"}, {"pcm_b64", frame == "first" ? base64::encode(bytes) : "AAA="}});
-    }
-    q.push({{"op", "note"}, {"text", "[done]"}});
-    q.push({{"op", "audio"}, {"pcm_b64", "AAA="}});
-    auto batch = q.pop();
-    require(batch.frames[0] == "latest" && batch.frames[1] == "latest" && batch.audio.size() == 2 &&
-                batch.audio.front() == pcm && batch.audio.back() == vector<float>{0} &&
-                !q.drain_media(batch) && q.pop().op == "note" && q.drain_media(batch) &&
-                batch.audio.front() == vector<float>{0}, "media coalescing");
-    q.push({{"op", "cancel"}});
-    require(q.interrupted(batch), "interrupt during generation");
+    q.push({{"op","text"},{"text","old"},{"epoch",0},{"turn_id",1}});
+    auto old = q.pop();
+    q.push({{"op","cancel"},{"epoch",1}});
+    q.push({{"op","text"},{"text","fresh"},{"epoch",1},{"turn_id",2}});
+    q.push({{"op","cancel"},{"epoch",1}});
+    q.push({{"op","text"},{"text","duplicate"},{"epoch",1},{"turn_id",2}});
+    q.push({{"op","text"},{"text","stale"},{"epoch",0},{"turn_id",3}});
+    q.push({{"op","text"},{"text","last"},{"epoch",1},{"turn_id",4}});
+    require(q.interrupted(old) && q.pop().op == "cancel" && q.pop().text == "fresh" && q.pop().text == "last",
+            "epoch cancellation or duplicate input");
 
-    const string left = "close(\"terminal on the left\")", right = "close(\"terminal on the right\")";
-    const string multi = "Scroll down. Then click the button.";
-    require(!has_second_sentence("scroll down. No wait.") && !has_second_sentence("Scroll down! One two three") &&
-                has_second_sentence(multi) && has_second_sentence("Stop? Poi apri il menu."), "second sentence");
     StrictConfirmation policy;
-    require(policy.required == 3 && policy.cutoff == 0.0f && policy.pause_confirm &&
-                !policy.accept(left, multi, 1.0f, false, false) && !policy.accept(right, multi, 1.0f, false, false) &&
-                !policy.accept(right, multi, 1.0f, false, false) &&
-                policy.accept("close(\"Terminal on the right\")", multi, 1.0f, false, false), "exact call confirmation");
-    require(!policy.accept("click(lower, \"Green button\")", multi, 1.0f, false, false) &&
-                !policy.accept("click(lower, \"Green\")", multi, 1.0f, false, false) && policy.count == 1 &&
-                !policy.accept("", multi, 1.0f, false, false) && !policy.count, "no single-word confirmation");
-    for (int i = 0; i < 4; ++i)
-        require(!policy.accept(left, "Close the terminal. No wait.", 1.0f, false, false), "premature commit");
-    require(!policy.accept("idle()", "", 1.0f, true, true) && !policy.accept(left, multi, 0.0f, false, true) &&
-                !policy.accept(left, multi, -0.5f, false, true) &&
-                policy.accept(right, "", 0.0f, true, false) && policy.accept("cancel()", "", -0.5f, true, false) &&
-                policy.accept(left, "", 0.17f, false, true), "margin, typed, running cancel and pause policy");
+    require(!policy.accept("say(\"Yes\")", 1, false, false) &&
+            policy.accept("say(\"Sì\")", 1, false, true) &&
+            !policy.accept("click(lower, \"A\")", 1, false, true) &&
+            !policy.accept("click(lower, \"a\")", 1, false, true), "reply versus exact desktop agreement");
+    for (string diff : {"scroll(upper, \"down\")","scroll(lower, \"up\")","press(\"enter\")"}) {
+        policy.reset();
+        require(!policy.accept("scroll(lower, \"down\")",1,false,false) &&
+                !policy.accept(diff,1,false,true) && policy.accept(diff,1,false,true), "full action agreement");
+    }
+    policy.reset();
+    require(!policy.accept("type(\"A\")",1,false,false) && !policy.accept("type(\"a\")",1,false,true) &&
+            !policy.accept("press(\"left\")",0,false,true) && policy.accept("cancel()",-1,true,false) &&
+            !policy.accept("idle()",1,true,true), "literal, margin and immediate policies");
 
-    SpeechWindow speech(layout);
-    const vector<float> voice(5600, 0.02f), quiet(5600, 0.001f);
-    auto push = [&](const vector<float> &chunk) { return speech.append(chunk, pcm_rms(chunk)); };
-    require(push(quiet) == AudioStep::skip && speech.live_pcm.empty(), "pure silence guard");
-    require(push(voice) == AudioStep::decode && !speech.tail_paused() &&
-                push(quiet) == AudioStep::skip && speech.live_pcm.size() == 11200 &&
-                push(quiet) == AudioStep::skip && speech.live_pcm.empty(), "two quiet chunks reset");
+    SpeechWindow speech(layout, vad);
+    vector<float> voice(320), quiet(320);
+    for (size_t i=0; i<voice.size(); ++i) voice[i] = 0.02 * std::sin(i*0.15707963);
+    uint64_t id = 0;
+    auto push = [&](const vector<float> &block) {return speech.append(block,pcm_rms(block),++id,5600);};
+    for (int i = 0; i < 30; ++i) {
+        require(push(quiet) == AudioStep::skip && !speech.turn_id, "quiet preroll woke decoder");
+    }
+    require(speech.preroll.size() == 8000, "missing 500 ms of onset context");
+    speech.reset();
+    require(speech.preroll.empty(), "onset context crossed a reset");
+    auto proposal = [&](const string &call, float margin) {
+        Result r;
+        r.raw = typed_prefix("test") + call;
+        r.complete = true;
+        r.parse(layout);
+        r.margin = margin;
+        require(!r.action.is_null(), "invalid test proposal " + call);
+        return r;
+    };
+    for (string filler : {"Non ho ricevuto istruzioni specifiche.", "No specific instructions were provided.",
+                          "Non ho informazioni in tempo reale.", "I have no instructions.", "I did not receive any.",
+                          "I don't have real-time information.", "Nessuna istruzione.", "Nessun comando.",
+                          "Non ho capito.", "I did not understand."}) {
+        auto reply = proposal("say(" + json(filler).dump() + ")", 7);
+        require(is_empty_filler_reply(filler) && !speech.confirm(reply, false) && !speech.pending,
+                "audio filler became actionable");
+    }
+    for (string reply : {"Yes, I can hear you.", "Sì, ti sento.", "It's 18:37."}) {
+        auto say = proposal("say(" + json(reply).dump() + ")", 0.01f);
+        require(!is_empty_filler_reply(reply) && say.typed_action() && !speech.confirm(say, false) &&
+                !speech.pending, "typed and audio reply margins");
+        say.margin = 4.5f;
+        require(!speech.confirm(say, false) && speech.pending, "strong reply needs an endpoint");
+        speech.quiet = tail_samples;
+        say.margin = 4.49f;
+        require(!speech.confirm(say, false) && !speech.pending, "weak final reply");
+        speech.reset();
+        say.margin = 4.5f;
+        require(!speech.confirm(say, false), "early reply");
+        speech.quiet = tail_samples;
+        require(speech.confirm(say, false), "strong endpoint reply");
+        speech.reset();
+    }
+    require(!proposal("idle()", -0.03f).typed_action() && !Result{}.typed_action() &&
+            proposal("click(lower, \"Notes\")", 0.01f).typed_action() &&
+            proposal("type(lower, \"address bar\", \"ciao\")", 0.01f).typed_action(),
+            "typed action suppressed or idle dispatched");
+    std::puts("PASS typed commands, audio reply threshold and background filler suppression");
     Result candidate;
     candidate.raw = "heard(\"Scroll down\") scroll(lower, \"down\")";
-    candidate.ids = {42, 43};
-    candidate.first_ts = 10;
-    candidate.margin = 1.0f;
+    candidate.ids = {42,43};
     candidate.complete = true;
+    candidate.margin = 1;
     candidate.parse(layout);
-    Inbox outcomes(layout);
-    outcomes.push({{"op", "note"}, {"text", "[done] click"}});
-    auto done = outcomes.pop();
-    Input next;
-    require(!speech.can_decide(done) && !outcomes.drain_media(next), "completion alone cannot trigger a decision");
-    outcomes.push({{"op", "audio"}, {"pcm_b64", base64::encode(bytes)}});
-    require(outcomes.drain_media(next) && push(next.audio.front()) == AudioStep::decode &&
-                speech.can_decide(next) && !speech.can_decide(done), "only queued speech can trigger the next decision");
-    auto pend = [&](const Result &result) {
+    // Test endpoint timing independently of whether a pure tone sounds like speech.
+    auto start_voice = [&] {
         speech.reset();
-        require(push(voice) == AudioStep::decode && !speech.confirm(result, false) && speech.pending &&
-                    speech.confirmation.count == 1, "pending speech action");
+        speech.turn_id = ++id;
     };
+    auto pend = [&] {
+        start_voice();
+        for (int i=0;i<17;++i) require(push(voice)==AudioStep::skip, "premature decode");
+        require(push(voice)==AudioStep::decode && !speech.confirm(candidate,false) && speech.pending,
+                "pending voice");
+    };
+    auto strong = proposal("scroll(lower, \"up\")", 2.0f);
+    auto idle = proposal("idle()", -0.1f);
+    for (auto second : {strong, candidate, idle, proposal("close(\"Notes\")", 9.0f)}) {
+        start_voice();
+        require(!speech.retry_endpoint(strong) && !speech.confirm(idle, false) &&
+                !speech.retry_endpoint(strong), "retry before endpoint");
+        speech.quiet = tail_samples;
+        for (auto call : {"press(\"enter\")", "click(lower, \"Notes\")", "close(\"Notes\")", "type(\"Hi\")",
+                          "say(\"Yes\")", "cancel()", "idle()"})
+            require(!speech.retry_endpoint(proposal(call, 8)), "unsafe endpoint retry");
+        require(!speech.retry_endpoint(proposal("scroll(lower, \"up\")", 1.99f)) &&
+                speech.retry_endpoint(strong) && !speech.confirm(strong, false) &&
+                !speech.retry_endpoint(strong), "bounded endpoint retry");
+        require(speech.confirm(second, false) == (second.raw == strong.raw), "retry changed action");
+    }
+    start_voice();
+    speech.quiet = tail_samples;
+    require(!speech.retry_endpoint(strong), "retry without a truncated partial");
+    // Mid-speech direction revision ("scroll down" -> final "scroll up") also triggers bounded re-confirmation.
+    start_voice();
+    require(!speech.confirm(candidate, false) && speech.pending, "initial mid-speech scroll pending");
+    speech.quiet = tail_samples;
+    require(speech.retry_endpoint(strong) && !speech.confirm(strong, false) && !speech.retry_endpoint(strong),
+            "revised scroll direction triggers bounded endpoint retry");
+    require(speech.confirm(strong, false), "second agreeing scroll commits");
+    start_voice();
+    for (int i = 0; i < 20; ++i)
+        require(speech.append(voice, pcm_rms(voice), ++id, 5600, 12) == AudioStep::skip, "backlog defers speculative decode");
+    require(speech.append(voice, pcm_rms(voice), ++id, 5600, 3) == AudioStep::decode, "caught-up backlog decodes immediately");
+    for (int i = 0; i < 12; ++i)
+        require(speech.append(quiet, pcm_rms(quiet), ++id, 5600, 12) == AudioStep::skip, "wait for full tail");
+    require(speech.append(quiet, pcm_rms(quiet), ++id, 5600, 12) == AudioStep::redecode, "backlog never delays utterance endpoint");
+    std::puts("PASS backlog-aware real-time decode pacing");
+    pend();
+    vector<float> low(320, 0.002f);
+    for (int i=0; i<15; ++i) require(push(low)==AudioStep::skip, "cut off a soft syllable");
+    require(push(low)==AudioStep::redecode, "noisy tail exceeded 320 ms");
+    pend();
+    for (int i=0; i<3; ++i) push(low);
+    for (int i=0; i<12; ++i) require(push(quiet)==AudioStep::skip, "ignored energy at start of tail");
+    require(push(quiet)==AudioStep::redecode, "mixed tail exceeded 320 ms");
+    pend();
+    for (int i=0; i<12; ++i) push(quiet);
+    require(push(voice)==AudioStep::skip && !speech.tail_paused(), "resumed speech ended prematurely");
+    start_voice();
+    for (int i = 0; i < 6; ++i) push(voice);
+    for (int i = 0; i < 4; ++i) push(quiet);
+    require(push(quiet) == AudioStep::decode && !speech.confirm(candidate, false), "short speech evidence");
+    for (int i = 0; i < 7; ++i) require(push(quiet)==AudioStep::skip, "premature short endpoint");
+    require(push(quiet) == AudioStep::redecode && speech.confirm(candidate, false), "short speech endpoint");
+    pend();
+    speech.screen_changed(0);
+    require(speech.pending.has_value(), "unrelated screen");
+    for (int i=0;i<12;++i) require(push(quiet)==AudioStep::skip,"premature endpoint");
+    require(push(quiet)==AudioStep::redecode && speech.confirm(candidate,false), "endpoint needs fresh agreement");
+    pend();
+    speech.screen_changed(1);
+    require(!speech.pending && !speech.confirmation.count, "revalidate screen at endpoint");
+    pend();
     speech.update_windows("[windows] A");
-    pend(candidate);
-    speech.update_windows("[windows] A");
-    require(speech.pending && speech.confirmation.count == 1, "unchanged windows preserve pending action");
-    speech.update_windows("[windows] B");
-    require(!speech.pending && !speech.confirmation.count && push(quiet) == AudioStep::redecode &&
-                push(quiet) == AudioStep::skip, "changed windows re-evaluate once on silent tail");
-    pend(candidate);
-    speech.screen_changed(0);
-    require(speech.pending && speech.confirmation.count == 1 && push(quiet) == AudioStep::commit,
-            "upper video preserves a lower action");
-    pend(candidate);
-    speech.screen_changed(1);
-    require(!speech.pending && !speech.confirmation.count && push(quiet) == AudioStep::redecode &&
-                push(quiet) == AudioStep::skip, "changed lower frame re-evaluates lower action once");
-    auto upper = candidate;
-    upper.action = parse_action("scroll(upper, \"down\")", layout);
-    pend(upper);
-    speech.screen_changed(1);
-    require(speech.pending && speech.confirmation.count == 1, "lower video preserves an upper action");
-    speech.screen_changed(0);
-    require(!speech.pending && !speech.confirmation.count && push(quiet) == AudioStep::redecode,
-            "changed upper frame re-evaluates upper action once");
-    auto reply = candidate;
-    reply.action = parse_action("say(\"Sì, ti sento.\")", layout);
-    pend(reply);
-    speech.screen_changed(0);
-    speech.screen_changed(1);
-    speech.update_windows("[windows] C");
-    require(speech.pending && push(quiet) == AudioStep::commit, "say survives screen and window updates");
-    for (string call : {"close(\"kitty\")", "focus(\"com.t3tools.T3Code\")"}) {
-        auto win_op = candidate;
-        win_op.action = parse_action(call, layout);
-        pend(win_op);
-        speech.screen_changed(0);
-        speech.screen_changed(1);
-        require(speech.pending && push(quiet) == AudioStep::commit, "close/focus survive pixel flicker");
-        pend(win_op);
-        speech.update_windows("[windows] " + call);
-        require(!speech.pending && push(quiet) == AudioStep::redecode, "close/focus re-evaluate on window change");
+    require(!speech.pending, "legacy window state");
+    auto records = json::array({json{{"handle","a"},{"app","brave"},{"title","(a | b)"}},
+                                json{{"handle","b"},{"app","kitty"},{"title","c"}}});
+    speech.update_windows("same", records);
+    pend();
+    speech.pending->action = parse_action("close(\"kitty\")",layout);
+    records[0]["title"] = "new (tab)";
+    speech.update_windows("same", records);
+    require(speech.pending.has_value(), "unrelated title");
+    records[1]["title"] = "updated | (test)";
+    speech.update_windows("same", records);
+    require(!speech.pending, "related title");
+    pend();
+    for (int i=0;i<2;i++) {
+        for(int j=0;j<18;j++) push(voice);
+        require(!speech.confirm(candidate,false), "no mid-speech commit");
     }
-    auto unbound = candidate;
-    unbound.action = parse_action("press(\"space\")", layout);
-    for (int i = 0; i < 2; ++i) {
-        pend(unbound);
-        speech.screen_changed(i);
-        require(!speech.pending && !speech.confirmation.count && push(quiet) == AudioStep::redecode,
-                "either frame re-evaluates an unbound action");
-    }
-    auto typed_cross = candidate;
-    typed_cross.action = parse_action("type(lower, \"box\", \"1234\")", layout);
-    for (int i = 0; i < 2; ++i) {
-        pend(typed_cross);
-        speech.screen_changed(i);
-        require(!speech.pending && !speech.confirmation.count && push(quiet) == AudioStep::redecode,
-                "either frame re-evaluates a potentially cross-monitor type action");
-    }
-    speech.reset();
-    // Title-only edits on an unrelated window must not discard a pending close/focus for another window.
-    speech.update_windows(
-        "[windows] lower: brave-browser (Brave 1) handle=0xff0101 left xywh=15,1150,1698,1350 | "
-        "lower: kitty handle=0xff0102 right xywh=1723,1150,1698,1350 (focused)");
-    Result close_kitty = candidate;
-    close_kitty.action = parse_action("close(\"kitty\")", layout);
-    pend(close_kitty);
-    speech.update_windows(
-        "[windows] lower: brave-browser (Brave 2) handle=0xff0101 left xywh=15,1150,1698,1350 | "
-        "lower: kitty handle=0xff0102 right xywh=1723,1150,1698,1350 (focused)");
-    require(speech.pending && push(quiet) == AudioStep::commit,
-            "unrelated window title edit preserves pending close");
-    speech.reset();
-    pend(close_kitty);
-    speech.update_windows(
-        "[windows] lower: brave-browser (Brave 2) handle=0xff0101 left xywh=15,1150,1698,1350 | "
-        "lower: kitty (Updated) handle=0xff0102 right xywh=1723,1150,1698,1350 (focused)");
-    require(!speech.pending && push(quiet) == AudioStep::redecode,
-            "target window title edit invalidates pending close");
-    speech.reset();
-    std::puts("PASS completion requires new input, window and per-display silent-tail validation");
-    require(push(voice) == AudioStep::decode && !speech.confirm(candidate, false) && speech.pending &&
-                push(quiet) == AudioStep::commit && speech.pending->ids == candidate.ids &&
-                speech.pending->first_ts == 10 && speech.pending->action["op"] == "scroll", "silent-tail replay");
-    require(speech.feedback(candidate.heard, false) == json{{"event","heard"},{"text","Scroll down"},{"final",false}} &&
-                speech.feedback(candidate.heard, false).is_null() && speech.feedback("", true).is_null() &&
-                speech.feedback(candidate.heard, true)["final"] == true, "heard updates and final emission");
-    speech.finish(false, 0);
-    require(!speech.pending && speech.live_pcm.empty() && !speech.post_cancel_mute, "clear committed speech");
-    require(push(voice) == AudioStep::decode && !speech.confirm(candidate, false) &&
-                !speech.confirm(Result{}, false) && push(quiet) == AudioStep::skip && !speech.pending,
-            "incomplete speech invalidates pending action");
-    speech.reset();
-    vector<float> paused = voice;
-    auto changed = candidate;
-    changed.action = parse_action("close(\"kitty\")", layout);
-    require(push(voice) == AudioStep::decode && !speech.confirm(candidate, false) &&
-                !speech.confirm(changed, false) && !speech.pending && push(quiet) == AudioStep::redecode,
-            "changed verb cannot commit on silence");
-    require(!speech.confirm(candidate, false) && !speech.confirm(changed, false) &&
-                speech.confirm(changed, false), "changed verb requires fresh agreement");
-    speech.reset();
-    std::fill(paused.end() - tail_samples, paused.end(), 0.0f);
-    require(push(paused) == AudioStep::decode && speech.tail_paused() && speech.confirm(candidate, false),
-            "320ms trailing pause");
+    for (int i=0;i<12;i++) require(push(quiet)==AudioStep::skip,"premature commit");
+    require(push(quiet)==AudioStep::commit, "agreed quiet tail");
     speech.finish(true, silence);
-    speech.finish(false, 0);
-    require(speech.post_cancel_mute && push(voice) == AudioStep::skip && speech.live_pcm.empty() &&
-                push(quiet) == AudioStep::skip && !speech.post_cancel_mute && push(voice) == AudioStep::decode,
-            "post-cancel utterance absorption");
-    speech.finish(true, 0);
-    require(!speech.post_cancel_mute, "typed cancel must not mute the microphone");
-    require(context_size == 8192 && !needs_compaction(6144, 0) && !needs_compaction(5632, 512) &&
-                needs_compaction(5633, 512) && needs_compaction(6145, 0), "KV compaction boundary");
+    speech.reset();
+    for(int i=0;i<30;++i) require(push(voice)==AudioStep::skip && speech.post_cancel_mute, "stop echo");
+    for(int i=0;i<16;++i) push(quiet);
+    require(!speech.post_cancel_mute, "resume on genuine silence");
+
+    auto wakes = [&](vector<float> signal) {
+        speech.reset();
+        signal.resize(signal.size()+16000,0);
+        for (size_t i=0; i+320<=signal.size(); i+=320) {
+            if (push(vector<float>(signal.begin()+i,signal.begin()+i+320)) != AudioStep::skip ||
+                speech.turn_id || speech.pending) return true;
+        }
+        return false;
+    };
+    require(!wakes(vector<float>(16000, 0.f)), "silence activated Silero VAD");
+    std::puts("PASS Silero v5.1.2 CPU graph and silence");
+    int trials = 0, required_trials = 0;
+    for (double rms : {0.,.002,.0025,.003,.0045,.006,.010,.020}) {
+        for (int offset : {5,30,100,330,345}) for(int count : {1,3}) {
+            vector<float> signal(11200);
+            for (int j=0;j<count;++j) {
+                std::mt19937 rng(42+j);
+                std::normal_distribution<double> noise;
+                for(int i=0;i<256;++i) {
+                    double t = i/16000.;
+                    signal[offset*16+j*1550+i] = std::exp(-260*t)*(std::sin(6.283185307*1320*t)+.45*noise(rng));
+                }
+            }
+            double gain = rms / std::max(pcm_rms(vector<float>(signal.begin(), signal.begin()+5600)),
+                                         pcm_rms(vector<float>(signal.begin()+5600,signal.end())));
+            for(auto &x : signal) x = std::round(std::clamp(x*gain,-1.,.99996)*32768)/32768;
+            require(!wakes(signal), "clack activated decoder");
+            ++trials;
+            if (rms > 0 && offset != 345) ++required_trials;
+        }
+    }
+    std::printf("PASS clacks: 0/%d required, 0/%d overall including straddled bursts\n", required_trials, trials);
+    for (double hz : {55., 85., 110.}) {
+        vector<float> knock(8000);
+        for (size_t i = 0; i < knock.size(); ++i) {
+            const double t = i / 16000.;
+            knock[i] = 0.1 * std::exp(-45*t) * std::sin(6.283185307*hz*t);
+        }
+        require(!wakes(knock), "desk knock activated decoder");
+    }
+    std::puts("PASS desk knocks: 0/3 activations");
+    if (const char *manifest = std::getenv("FREEDOM_DIVE_TEST_CORPUS")) {
+        std::ifstream file(manifest);
+        auto clips = json::parse(file).at("clips");
+        std::map<string,int> totals;
+        for (const auto &clip : clips) {
+            const string kind = clip.at("kind");
+            if (kind.rfind("human_",0) != 0 && kind != "ambient_control") continue;
+            std::ifstream in(clip.at("file").get<string>(),std::ios::binary);
+            require(bool(in),"missing test PCM");
+            string data((std::istreambuf_iterator<char>(in)), {});
+            auto signal = pcm16(data);
+            require(signal.size()==clip.at("samples") && wakes(signal)==(kind!="ambient_control"),
+                    "speech classification: " + clip.at("id").get<string>());
+            ++totals[clip.at("lang").get<string>()+" "+kind];
+            if (kind=="human_headset" && clip.at("id").get<string>().find("-stop-")!=string::npos) {
+                const double gain = std::pow(10.,-36./20.)/pcm_rms(signal);
+                for(auto &x:signal) x*=gain;
+                require(wakes(signal), "missed quiet stop");
+                ++totals["-36 dBFS stops"];
+            }
+            if (kind=="human_headset" && clip.at("id").get<string>()=="h1-en-command-04-headset") {
+                speech.reset();
+                size_t endpoint_ms = 0, wakes_after = 0;
+                for (size_t i = 0; i + 320 <= signal.size(); i += 320) {
+                    vector<float> frame(signal.begin() + i, signal.begin() + i + 320);
+                    auto step = push(frame);
+                    if (!endpoint_ms && (step == AudioStep::redecode || step == AudioStep::commit)) {
+                        endpoint_ms = (i + 320) / 16;
+                        require(speech.quiet == 0 && speech.vad_quiet >= vad_tail_samples,
+                                "expected Silero neural endpoint on room tone");
+                        speech.finish(false, pcm_rms(frame));
+                    } else if (endpoint_ms && speech.turn_id) {
+                        ++wakes_after;
+                    }
+                }
+                require(endpoint_ms > 1200 && endpoint_ms < 1800 && wakes_after == 0,
+                        "noisy room-tone neural endpoint timing or retrigger");
+            }
+        }
+        for(const auto &[name,n] : totals) std::printf("PASS %s: %d/%d\n",name.c_str(),n,n);
+    }
+    if (const char *manifest = std::getenv("FREEDOM_DIVE_TEST_NOISE")) {
+        std::ifstream file(manifest);
+        auto clips = json::parse(file).at("clips");
+        for (int db : {0, -12}) {
+            std::map<string, std::pair<int, int>> totals;
+            for (const auto &clip : clips) {
+                std::ifstream in(clip.at("pcm16k").get<string>(), std::ios::binary);
+                require(bool(in), "missing noise PCM");
+                auto signal = pcm16(string((std::istreambuf_iterator<char>(in)), {}));
+                require(!signal.empty(), "empty noise PCM");
+                for (auto &x : signal) x *= std::pow(10., db / 20.);
+                auto &[hits, n] = totals[clip.at("category").get<string>()];
+                ++n;
+                if (wakes(signal)) ++hits;
+            }
+            for (const auto &[name, result] : totals) {
+                std::printf("Silero %s %d dB: %d/%d wakes\n", name.c_str(), db, result.first, result.second);
+                if (name == "keyboard_typing" || name == "mouse_click" || name == "clapping" ||
+                    name == "door_wood_knock" || name == "breathing")
+                    require(!result.first, "unexpected speech onset in " + name);
+            }
+        }
+        if (const char *corpus = std::getenv("FREEDOM_DIVE_TEST_CORPUS")) {
+            // Verify Silero stays responsive across continuous idle noise without manual resets.
+            speech.reset();
+            uint64_t tid = 1;
+            auto stream_pcm = [&](const vector<float> &pcm, float gain = 1.f) {
+                uint64_t start = tid, woke = 0;
+                for (size_t i = 0; i + SileroVad::frame <= pcm.size(); i += SileroVad::frame) {
+                    vector<float> slice(SileroVad::frame);
+                    for (size_t j = 0; j < SileroVad::frame; ++j) slice[j] = pcm[i + j] * gain;
+                    if (speech.append(slice, pcm_rms(slice), tid++, 5120) != AudioStep::skip || speech.turn_id) {
+                        if (!woke) woke = speech.turn_id ? speech.turn_id : tid;
+                        speech.finish(false, 0.f);
+                    }
+                }
+                for (size_t i = 0; i < 70; ++i) {
+                    vector<float> sil(SileroVad::frame, 0.f);
+                    speech.append(sil, 0.f, tid++, 5120);
+                }
+                return woke ? int64_t(woke - start) : int64_t(-1);
+            };
+            int fed_noise = 0;
+            for (const auto &clip : clips) {
+                const string cat = clip.at("category");
+                if (cat != "keyboard_typing" && cat != "mouse_click" && cat != "clapping" && cat != "breathing")
+                    continue;
+                std::ifstream in(clip.at("pcm16k").get<string>(), std::ios::binary);
+                auto signal = pcm16(string((std::istreambuf_iterator<char>(in)), {}));
+                require(stream_pcm(signal) < 0, "continuous stream false wake on " + cat);
+                ++fed_noise;
+            }
+            require(fed_noise == 40, "expected 40 desktop-noise ESC-50 clips");
+            std::ifstream cfile(corpus);
+            for (const auto &clip : json::parse(cfile).at("clips")) {
+                const string cid = clip.at("id");
+                if (cid != "h1-it-command-03-headset" && cid != "h2-it-hear") continue;
+                std::ifstream in(clip.at("file").get<string>(), std::ios::binary);
+                auto signal = pcm16(string((std::istreambuf_iterator<char>(in)), {}));
+                const auto offset = stream_pcm(signal);
+                require(offset >= 0 && (cid != "h2-it-hear" || offset <= 8),
+                        "continuous stream missed or delayed speech: " + cid);
+            }
+            std::puts("PASS continuous noise-to-speech Silero stability");
+        }
+    }
+    require(context_size == 4096 && !needs_compaction(3072, 0) && !needs_compaction(2560, 512) &&
+                needs_compaction(2561, 512) && needs_compaction(3073, 0), "KV compaction boundary");
     std::puts("PASS coalescing, strict confirmation, silent-tail commit, post-cancel mute and KV compaction");
     const auto arch = inspect(path);
     std::printf("PASS GGUF header general.architecture=%s\n", arch.c_str());
-    std::puts("freedom-dive-omni self-test passed (CPU only, no model load)");
+    std::puts("freedom-dive-omni self-test passed (CPU only, Silero loaded, GGUF header only)");
 }
 
-void run(const string &path, const DisplayLayout &layout) {
+void run(const string &path, const DisplayLayout &layout, SileroVad &vad) {
     auto projector = model_file("FREEDOM_DIVE_OMNI_MMPROJ", "FREEFALL_OMNI_MMPROJ",
                                 {"mmproj-Qwen3-Omni-30B-A3B-Instruct-Q8_0.gguf"});
     require(ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU), "no GPU backend registered");
@@ -1571,7 +1885,7 @@ void run(const string &path, const DisplayLayout &layout) {
     params.image_min_tokens = 128;
     mtmd::context_ptr mm(mtmd_init_from_file(projector.c_str(), model.get(), params));
     require(bool(mm), "projector initialization failed");
-    Engine engine(ctx.get(), mm.get(), layout);
+    Engine engine(ctx.get(), mm.get(), layout, vad);
     Inbox inbox(layout);
     emit({{"event", "ready"}, {"model", "qwen3-omni-30b-a3b"}});
     Reader reader(inbox);
@@ -1607,13 +1921,17 @@ int main(int argc, char **argv) try {
     const DisplayLayout layout(displays.value_or("upper,lower"));
     auto path = model_file("FREEDOM_DIVE_OMNI_MODEL", "FREEFALL_OMNI_MODEL",
                            {"Qwen3-Omni-30B-A3B-Instruct-IQ3_M.gguf", "Qwen3-Omni-30B-A3B-Instruct-Q4_K_M.gguf"});
+    const auto vad_path = vad_file();
     if (test) {
-        self_test(path);
+        load_cpu_backend();
+        SileroVad vad(vad_path);
+        self_test(path, vad);
     } else {
         inspect(path);
         ggml_backend_load_all_from_path(backend_directory().c_str());
         llama_backend_init();
-        run(path, layout);
+        SileroVad vad(vad_path);
+        run(path, layout, vad);
         llama_backend_free();
     }
     std::fclose(wire);

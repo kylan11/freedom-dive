@@ -29,6 +29,10 @@ const ROLES: &[(&str, &[&str])] = &[
 fn alias(s: &str) -> &'static [&'static str] {
     ROLES.iter().find(|r| r.0 == s).map_or(&[], |r| r.1)
 }
+pub(crate) fn is_browser(w: &VisibleWindow) -> bool {
+    let app = if w.app.is_empty() { &w.class } else { &w.app };
+    alias("browser").iter().any(|name| app.eq_ignore_ascii_case(name))
+}
 fn known(s: &str) -> bool {
     ROLES.iter().any(|&(role, names)| role == s || names.contains(&s))
 }
@@ -50,32 +54,422 @@ fn strip(s: &str) -> &str {
     s.trim().trim_end_matches(['.', ',', ';', ':', '!', '?', ' '])
 }
 
+fn without_preamble(request: &str) -> &str {
+    static PREAMBLE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:(?:please|(?:can|could|would|will)\s+you|hey|ok(?:ay)?|per\s+(?:favore|cortesia|piacere)|puoi|potresti|mi|fammi|dai|allora|ehi|gentilmente)[\s,.!?:]+)+").unwrap()
+    });
+    let text = request.trim();
+    PREAMBLE.find(text).map_or(text, |m| &text[m.end()..])
+}
+
+pub(crate) fn command(request: &str) -> &str {
+    static COURTESY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:[\s,.!?:]+(?:please|for\s+me|thanks|thank\s+you|per\s+(?:favore|cortesia|piacere)|grazie|un\s+(?:attimo|po['’]?)))+$").unwrap()
+    });
+    let text = strip(without_preamble(request));
+    COURTESY.find(text).map_or(text, |m| strip(&text[..m.start()]))
+}
+
 static SUFFIX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b(?:(?:(?:on|in)(?: the)? )?(upper|lower|top|bottom|left|right|primary|main) (?:monitor|display|screen)|sul(?:lo)? (?:monitor|schermo) (superiore|inferiore)|(upper|lower|primary))$").unwrap()
 });
 static PREFIX: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:(?:(?:on|in)(?: the)? )?(?:(upper|lower|primary)(?: (?:monitor|display|screen))?|(top|bottom|left|right|main) (?:monitor|display|screen))|(?:sul(?:lo)? )?(?:monitor|schermo) (superiore|inferiore))(?: |$)").unwrap()
 });
+pub(crate) fn monitor_only(name: &str) -> bool {
+    PREFIX.find(name).is_some_and(|m| m.end() == name.len())
+}
+
 static CLAUSE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\b(?:in|into|of)\s+(?:the\s+)?").unwrap());
 static TRAILING: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:on|at)\s+(?:the\s+)?(left|right|top|bottom)$").unwrap());
 static DICTATE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)\b(?:type|write|scrivi|digita)\s+(?:the (?:word|text|phrase) |la parola )?["'“‘]?"#).unwrap()
+    Regex::new(
+    r"(?i)^(?:(?:in|into|nel|nella|sulla) .+? )?(?:type|write|scrivi|scrivere|digita|digitare)(?:\s+|:\s*)(?:(?:the (?:word|text|phrase)|la parola) )?"
+).unwrap()
 });
+static FIELD_FIRST: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+    r"(?i)^(?:(?:in|into) (?:the )?(?:address bar|search (?:bar|box|field)|text (?:box|field)|field)|(?:nella|nel|sulla) (?:barra(?: degli indirizzi| di ricerca)?|campo(?: di ricerca)?))[:,]?\s+"
+).unwrap()
+});
+static DESTINATION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\s+(?:in|into|on|nel|nella|sulla|sul)\s+").unwrap());
 
-pub(crate) fn typing_context(request: &str, text: &str) -> Result<String, String> {
-    // The literal cannot authorize a window, and a window name cannot replace the literal.
-    let start = match DICTATE.find(request) {
-        Some(m) => m.end(),
-        None => request.find(text).ok_or("text does not match request")?,
-    };
-    let after = request[start..]
-        .strip_prefix(text)
-        .ok_or("text does not match request")?;
-    if after.starts_with(char::is_alphanumeric) {
+fn unquote(s: &str) -> &str {
+    for (open, close) in [('"', '"'), ('\'', '\''), ('“', '”'), ('‘', '’')] {
+        if let Some(inner) = s.strip_prefix(open).and_then(|s| s.strip_suffix(close)) {
+            return inner;
+        }
+    }
+    s
+}
+
+pub(crate) fn dictation(request: &str, proposal: &str) -> Result<(String, String), String> {
+    // Punctuation and courtesy words can be part of the dictated literal.
+    let request = without_preamble(request);
+    let verb = DICTATE.find(request).ok_or("explicit dictation required")?;
+    let rest = &request[verb.end()..];
+    let start = verb.end() + FIELD_FIRST.find(rest).map_or(0, |m| m.end());
+    let mut rest = &request[start..];
+    let mut end = rest.len();
+    if rest.starts_with(['"', '\'', '“', '‘']) {
+        rest = command(rest);
+        let closing = match rest.chars().next().unwrap() {
+            '“' => '”',
+            '‘' => '’',
+            c => c,
+        };
+        end = rest.rfind(closing).filter(|&i| i > 0).ok_or("unclosed literal")? + closing.len_utf8();
+        let suffix = &rest[end..];
+        if !strip(suffix).is_empty() && !DESTINATION.find(suffix).is_some_and(|m| m.start() == 0) {
+            return Err("unrecognized dictation suffix".into());
+        }
+    } else if let Some(m) = DESTINATION.find(rest) {
+        end = m.start();
+    } else if verb.as_str().to_lowercase().contains("word ") {
+        end = rest.trim_end_matches('.').len();
+    }
+    let literal = unquote(&rest[..end]);
+    let proposed = unquote(proposal);
+    if literal.is_empty() || literal.to_lowercase() != proposed.to_lowercase() {
         return Err("text does not match request".into());
     }
-    Ok(format!("{} {after}", &request[..start]))
+    Ok((format!("{} {}", &request[..start], &rest[end..]), literal.to_owned()))
+}
+
+pub(crate) fn drag_parts(request: &str) -> Result<(&str, &str), String> {
+    static DRAG: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)^(?:drag (?:from )?(.+?) to (.+)|(?:trascina|trascinare) (?:da )?(.+?) a (.+))$").unwrap()
+    });
+    let c = DRAG.captures(command(request)).ok_or("missing drag endpoints")?;
+    let i = if c.get(1).is_some() { 1 } else { 3 };
+    Ok((c.get(i).unwrap().as_str(), c.get(i + 1).unwrap().as_str()))
+}
+
+fn chord(value: &str) -> Option<Vec<String>> {
+    use freedom_dive_lines::keys::{is_modifier, linux_combo};
+    let mut keys = linux_combo(value)?;
+    let (last, mods) = keys.split_last_mut()?;
+    if is_modifier(last) || !mods.iter().all(|m| is_modifier(m)) {
+        return None;
+    }
+    mods.sort();
+    Some(keys)
+}
+
+fn shortcuts(intent: &str) -> &'static [&'static str] {
+    match intent {
+        "open a new tab"
+        | "open new tab"
+        | "new tab"
+        | "aprire una nuova scheda"
+        | "apri una nuova scheda"
+        | "apri nuova scheda"
+        | "nuova scheda" => &["ctrl+t"],
+        "close this tab"
+        | "close the tab"
+        | "close tab"
+        | "chiudere questa scheda"
+        | "chiudere la scheda"
+        | "chiudi questa scheda"
+        | "chiudi la scheda"
+        | "chiudi scheda" => &["ctrl+w"],
+        "reopen tab"
+        | "reopen closed tab"
+        | "reopen the last closed tab"
+        | "riapri scheda"
+        | "riaprire la scheda"
+        | "riapri la scheda"
+        | "riapri la scheda chiusa" => &["ctrl+shift+t"],
+        "refresh" | "reload" | "refresh the page" | "reload the page" | "aggiorna" | "ricarica"
+        | "aggiorna la pagina" | "ricarica la pagina" => &["ctrl+r", "f5"],
+        "go back" | "back" | "torna indietro" | "indietro" => &["alt+left"],
+        "go forward" | "forward" | "vai avanti" | "avanti" => &["alt+right"],
+        "focus address bar"
+        | "focus the address bar"
+        | "address bar"
+        | "barra degli indirizzi"
+        | "vai alla barra degli indirizzi" => &["ctrl+l"],
+        "copy" | "copia" | "copiare" => &["ctrl+c"],
+        "paste" | "incolla" | "incollare" => &["ctrl+v"],
+        "cut" | "taglia" => &["ctrl+x"],
+        "undo" | "annulla" => &["ctrl+z"],
+        "redo" | "ripeti" => &["ctrl+shift+z", "ctrl+y"],
+        "select all" | "seleziona tutto" => &["ctrl+a"],
+        "find" | "cerca" => &["ctrl+f"],
+        "next tab" | "scheda successiva" => &["ctrl+tab"],
+        "previous tab" | "scheda precedente" => &["ctrl+shift+tab"],
+        _ => &[],
+    }
+}
+
+pub(crate) fn closes_tab(request: &str) -> bool {
+    shortcuts(&command(request).to_lowercase()) == ["ctrl+w"]
+}
+
+pub(crate) fn key_context(request: &str, proposed: &str) -> Result<String, String> {
+    let lower = command(request).to_lowercase();
+    let end = DESTINATION.find(&lower).map_or(lower.len(), |m| m.start());
+    let proposal = chord(proposed).ok_or("invalid key combination")?;
+    let semantic = shortcuts(&lower[..end]);
+    if !semantic.is_empty() {
+        if semantic.iter().any(|key| chord(key).as_ref() == Some(&proposal)) {
+            return Ok(lower[end..].to_string());
+        }
+        return Err("shortcut does not match request".into());
+    }
+    let (verb, rest) = lower[..end].split_once(' ').ok_or("missing key")?;
+    if !matches!(verb, "press" | "premi" | "premere" | "hotkey" | "key" | "keypress") {
+        return Err("explicit key request required".into());
+    }
+    let key = rest
+        .trim_start_matches("the ")
+        .trim_start_matches("il tasto ")
+        .trim_end_matches(" key");
+    let key = key
+        .trim_start_matches("freccia ")
+        .trim_start_matches("arrow ")
+        .trim_end_matches(" arrow");
+    let key = match key {
+        "destra" => "right",
+        "sinistra" => "left",
+        "su" => "up",
+        "giù" | "giu" => "down",
+        "invio" => "enter",
+        "spazio" | "barra spaziatrice" => "space",
+        "canc" => "delete",
+        k => k,
+    };
+    if chord(key).as_ref() != Some(&proposal) {
+        return Err("key does not match request".into());
+    }
+    Ok(lower[end..].to_string())
+}
+
+pub(crate) fn scroll_context(request: &str, direction: &str) -> Result<String, String> {
+    let lower = command(request).to_lowercase();
+    static CLIPPED: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^(?:(?:[a-z]?orr[iy]|rri|ri)\s*)?(verso (?:l['’]alto|il basso)|in (?:alto|basso))$").unwrap()
+    });
+    static DIRECTION: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\b(?:(?:(?:in|verso)(?: (?:il|la))? )?(?:l['’])?(alto|basso)|up|down|su|giù|giu|sopra|sotto|sali|scendi)\b").unwrap()
+    });
+    let (verb, rest) = lower.split_once(' ').unwrap_or((&lower, ""));
+    let phrase = match verb {
+        "scroll" | "scrolla" | "scrollare" | "scorri" | "scorrere" => rest,
+        "sali" | "scendi" => &lower,
+        _ => CLIPPED
+            .captures(&lower)
+            .and_then(|c| c.get(1))
+            .ok_or("scroll not requested")?
+            .as_str(),
+    };
+    let mut found = false;
+    for m in DIRECTION.captures_iter(phrase) {
+        let d = match m.get(1).unwrap_or_else(|| m.get(0).unwrap()).as_str() {
+            "up" | "su" | "alto" | "sopra" | "sali" => "up",
+            _ => "down",
+        };
+        if d != direction {
+            return Err("scroll direction does not match request".into());
+        }
+        found = true;
+    }
+    if !found {
+        return Err("missing scroll direction".into());
+    }
+    Ok(DIRECTION
+        .replace_all(phrase, "")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" "))
+}
+
+pub(crate) fn close_object(request: &str) -> Result<String, String> {
+    let lower = command(request).to_lowercase();
+    let object = ["close ", "chiudi ", "chiudere "]
+        .iter()
+        .find_map(|p| lower.strip_prefix(p))
+        .ok_or("close not requested")?;
+    if object
+        .split_whitespace()
+        .any(|w| matches!(w, "tab" | "tabs" | "scheda" | "schede"))
+    {
+        return Err("a tab is not a window".into());
+    }
+    Ok(window_name(object))
+}
+
+fn window_name(object: &str) -> String {
+    let object = ["the ", "il ", "la "]
+        .iter()
+        .find_map(|p| object.strip_prefix(p))
+        .unwrap_or(object)
+        .trim();
+    object
+        .split_whitespace()
+        .map(|w| match w {
+            "terminale" => "terminal",
+            "sulla" | "sul" => "on",
+            "destra" => "right",
+            "sinistra" => "left",
+            _ => w,
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+pub(crate) fn focus_object(request: &str) -> Result<String, String> {
+    let lower = command(request).to_lowercase();
+    let (verb, object) = [
+        "focus ",
+        "switch to ",
+        "open ",
+        "launch ",
+        "start ",
+        "apri ",
+        "aprire ",
+        "avvia ",
+        "vai su ",
+        "vai sullo ",
+        "vai sul ",
+        "go to ",
+        "passa a ",
+        "passa allo ",
+        "passa al ",
+    ]
+    .into_iter()
+    .find_map(|p| lower.strip_prefix(p).map(|s| (p, s)))
+    .ok_or("focus not requested")?;
+    let object = window_name(object);
+    let monitor = match object.as_str() {
+        "schermo sotto" | "monitor sotto" | "schermo inferiore" | "monitor inferiore" | "bottom monitor" => "lower",
+        "schermo sopra" | "monitor sopra" | "schermo superiore" | "monitor superiore" | "top monitor" => "upper",
+        name => name
+            .strip_suffix(" monitor")
+            .or_else(|| name.strip_suffix(" screen"))
+            .or_else(|| name.strip_suffix(" display"))
+            .unwrap_or(name),
+    };
+    if matches!(monitor, "upper" | "lower" | "primary" | "left" | "right") {
+        if matches!(verb, "focus " | "switch to " | "passa a ")
+            || (monitor != object && matches!(verb, "vai sullo " | "vai sul " | "go to " | "passa allo " | "passa al "))
+        {
+            return Ok(monitor.into());
+        }
+        return Err("monitor switch not requested".into());
+    }
+    Ok(object)
+}
+
+pub(crate) fn visual_request(request: &str, op: &str, desc: &str) -> Result<Option<&'static str>, String> {
+    let lower = command(request).to_lowercase();
+    let (family, label) = [
+        ("double click ", "double_click"),
+        ("double-click ", "double_click"),
+        ("doppio clic ", "double_click"),
+        ("right click ", "right_click"),
+        ("right-click ", "right_click"),
+        ("clic destro ", "right_click"),
+        ("move to ", "move"),
+        ("move ", "move"),
+        ("sposta ", "move"),
+        ("click ", "click"),
+        ("clicca ", "click"),
+        ("cliccare ", "click"),
+        ("clic ", "click"),
+        ("open ", "click"),
+        ("apri ", "click"),
+        ("aprire ", "click"),
+        ("vai su ", "click"),
+        ("go to ", "click"),
+    ]
+    .into_iter()
+    .find_map(|(p, f)| lower.strip_prefix(p).map(|s| (f, s)))
+    .ok_or("pointer action not requested")?;
+    if family != op {
+        return Err("pointer action does not match request".into());
+    }
+    let desc = desc.to_lowercase();
+    if desc == "center" {
+        return if matches!(label, "center" | "centre" | "centro") {
+            Ok(None)
+        } else {
+            Err("unspecified control".into())
+        };
+    }
+    if desc.split_whitespace().any(|w| matches!(w, "terminate" | "pill")) || self_app(&desc) {
+        return Err("unsafe visual target".into());
+    }
+    let label = label
+        .trim_start_matches("on ")
+        .trim_start_matches("the ")
+        .trim_start_matches("su ")
+        .trim_start_matches("la ")
+        .trim_start_matches("il ");
+    let label = CLAUSE.find(label).map_or(label, |m| &label[..m.start()]);
+    let label = label
+        .replace("freccia a destra", "right arrow")
+        .replace("freccia destra", "right arrow")
+        .replace("freccia a sinistra", "left arrow")
+        .replace("freccia sinistra", "left arrow")
+        .replace("scheda di ", "scheda ")
+        .replace("scheda del browser", "scheda")
+        .replace("browser tab", "tab")
+        .replace("page tab", "tab")
+        .replace("barra degli indirizzi", "address bar");
+    let proposed = norm(&desc);
+    let matches = |word: &str| proposed.split_whitespace().any(|v| v == word);
+    for (arrow, opposite) in [("right arrow", "left"), ("left arrow", "right")] {
+        if label == arrow && matches("arrow") && !matches(opposite) {
+            return Ok(Some(arrow));
+        }
+    }
+    let label = norm(&label);
+    let mut required = label
+        .split_whitespace()
+        .map(|w| match w {
+            "scheda" => "tab",
+            "segnalibro" => "bookmark",
+            "collegamento" => "link",
+            "pulsante" | "bottone" => "button",
+            "icona" => "icon",
+            "chiudi" => "close",
+            w => w,
+        })
+        .filter(|w| !matches!(*w, "the" | "button" | "icon" | "on" | "a" | "to"));
+    // The original request supplies the role even if the description omits it.
+    let role_word = |w: &str| matches!(w, "tab" | "bookmark" | "link" | "item" | "entry" | "option");
+    let named = required.clone().any(|w| !role_word(w));
+    if required.any(|w| !(matches(w) || named && role_word(w))) {
+        return Err("visual label does not match request".into());
+    }
+    Ok(None)
+}
+
+pub(crate) fn visual_fallback(target: &str) -> bool {
+    !self_app(target)
+        && !is_handle(target)
+        && !target.ends_with(".desktop")
+        && !target.split_whitespace().any(|w| {
+            known(w)
+                || SIDES.contains(&w)
+                || matches!(
+                    w,
+                    "upper"
+                        | "lower"
+                        | "primary"
+                        | "window"
+                        | "workspace"
+                        | "monitor"
+                        | "display"
+                        | "screen"
+                        | "schermo"
+                        | "destra"
+                        | "sinistra"
+                )
+        })
 }
 
 pub fn is_handle(s: &str) -> bool {
@@ -150,7 +544,7 @@ pub fn window_clause(desc: &str) -> Option<&str> {
     if let Some(m) = TRAILING.captures(desc) {
         return m.get(1).map(|s| s.as_str());
     }
-    known(&first.to_lowercase()).then_some(first)
+    (known(&first.to_lowercase()) && !matches!(lower.as_str(), "video" | "player" | "paint")).then_some(first)
 }
 
 pub(crate) fn self_app(name: &str) -> bool {
@@ -162,14 +556,14 @@ pub(crate) fn self_app(name: &str) -> bool {
 }
 
 pub(crate) fn self_launch_request(text: &str) -> bool {
-    let trimmed = text.trim();
+    let trimmed = command(text);
     let Some((verb, rest)) = trimmed.split_once(char::is_whitespace) else {
         return false;
     };
     let verb = verb.trim_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase();
     if !matches!(
         verb.as_str(),
-        "open" | "launch" | "start" | "run" | "focus" | "apri" | "avvia" | "lancia"
+        "open" | "launch" | "start" | "run" | "focus" | "apri" | "aprire" | "avvia" | "lancia"
     ) {
         return false;
     }
@@ -189,37 +583,6 @@ pub(crate) fn self_launch_request(text: &str) -> bool {
         }
     }
     self_app(&target)
-}
-
-pub(crate) fn scroll_window_clause(desc: &str) -> Option<&str> {
-    let clause = window_clause(desc)?;
-    let lower_desc = desc.to_ascii_lowercase();
-    let lower_clause = clause.to_ascii_lowercase();
-    if lower_desc == lower_clause {
-        return Some(clause);
-    }
-    let remainder = lower_desc.replacen(&lower_clause, "", 1);
-    let generic = remainder.split_whitespace().all(|w| {
-        matches!(
-            w.trim_matches(|c: char| !c.is_alphanumeric()),
-            "" | "content"
-                | "contents"
-                | "area"
-                | "pane"
-                | "page"
-                | "view"
-                | "window"
-                | "body"
-                | "document"
-                | "screen"
-                | "panel"
-                | "the"
-                | "in"
-                | "on"
-                | "of"
-        )
-    });
-    generic.then_some(clause)
 }
 
 #[derive(Default)]
@@ -301,7 +664,7 @@ impl<'a> Windows<'a> {
     }
 
     pub(crate) fn intent(&self, request: &str, slot: Option<&str>) -> Result<Intent<'a>, String> {
-        let lower = strip(request).to_lowercase();
+        let lower = command(request).to_lowercase();
         let words: Vec<_> = lower
             .split_whitespace()
             .map(|s| s.trim_matches(|c: char| !c.is_alphanumeric()))
@@ -328,6 +691,14 @@ impl<'a> Windows<'a> {
                     return Err("action does not match requested display".into());
                 }
                 intent.display = Some(d);
+            } else if next == "arrow"
+                || matches!(prev, "arrow" | "freccia")
+                || (prev == "a" && i >= 2 && words[i - 2] == "freccia")
+                || (matches!(word, "player" | "paint" | "video")
+                    && next != "window"
+                    && matches!(prev, "click" | "the" | "clicca"))
+            {
+                continue;
             } else if let Some(direction) = SIDES.into_iter().find(|s| *s == word)
                 && (matches!(prev, "on" | "at")
                     || (prev == "the" && i >= 2 && matches!(words[i - 2], "on" | "at"))
@@ -369,8 +740,13 @@ impl<'a> Windows<'a> {
             apps.push(side);
         }
         if !apps.is_empty() {
-            intent.window =
-                Some(self.resolve_target(&apps.join(" "), slot.or(intent.display), intent.display.is_some())?);
+            intent.window = Some(self.resolve_target(&apps.join(" "), intent.display, intent.display.is_some())?);
+        }
+        if let Some(w) = intent.window
+            && slot.is_some()
+            && self.slot(w) != slot
+        {
+            return Err("action does not match requested display".into());
         }
         Ok(intent)
     }
@@ -629,6 +1005,260 @@ impl<'a> Windows<'a> {
             "[windows] none".into()
         } else {
             format!("[windows] {}", parts.join(" | "))
+        }
+    }
+}
+
+#[cfg(test)]
+mod visual_tests {
+    use super::*;
+    #[test]
+    fn arrow_direction_is_part_of_the_control_label() {
+        assert_eq!(
+            visual_request("click on the right arrow", "click", "arrow").unwrap(),
+            Some("right arrow")
+        );
+        assert!(visual_request("click on the right arrow", "click", "left arrow").is_err());
+    }
+}
+
+#[cfg(test)]
+mod command_tests {
+    use super::*;
+
+    #[test]
+    fn courtesy_clauses_leave_only_the_original_command() {
+        for (request, expected) in [
+            ("Scorri verso l'alto, per favore", "Scorri verso l'alto"),
+            ("Mi apri Svapomaxi, per cortesia?", "apri Svapomaxi"),
+            (
+                "Could you click the Amazon bookmark for me?",
+                "click the Amazon bookmark",
+            ),
+            ("Per cortesia, mi puoi aprire Note, per piacere, grazie!", "aprire Note"),
+            ("Please, would you scroll down for me? Thank you.", "scroll down"),
+            (
+                "Fammi, per piacere, scorri in basso un po', un attimo.",
+                "scorri in basso",
+            ),
+            ("Potresti scorrere in alto un po", "scorrere in alto"),
+            ("Click Help please, thanks", "Click Help"),
+            ("Click Thank You Notes", "Click Thank You Notes"),
+            ("Click Displease", "Click Displease"),
+            ("Press space in Terminal, please", "Press space in Terminal"),
+        ] {
+            assert_eq!(command(request), expected, "{request}");
+        }
+        for (request, desc) in [
+            ("Mi apri Svapomaxi, per cortesia?", "Svapomaxi"),
+            ("Could you click the Amazon bookmark for me?", "Amazon bookmark"),
+            ("Clicca la scheda di Wikipedia", "Wikipedia tab"),
+            ("Click the Notes browser tab", "Notes tab"),
+            ("Click the Notes page tab", "Notes tab"),
+            ("Clicca la scheda del browser Notes", "Notes tab"),
+            ("Click the Notes browser tab", "Notes"),
+            ("Clicca il segnalibro Notes", "Notes"),
+        ] {
+            assert!(visual_request(request, "click", desc).is_ok());
+            assert!(visual_request(request, "click", "Another bookmark").is_err());
+        }
+        for text in ["Thanks", "for me", "Ciao!", "Yes, please", "un po'"] {
+            let request = format!("Could you type {text}");
+            assert_eq!(dictation(&request, text).unwrap().1, text);
+            assert!(dictation(&request, "substitute").is_err());
+            let quoted = format!("Could you type “{text}”, please?");
+            assert_eq!(dictation(&quoted, text).unwrap().1, text);
+            assert!(dictation(&format!("Type “{text}” and press Enter"), text).is_err());
+        }
+        assert!(visual_request("Click the bookmark", "click", "Notes").is_err());
+        assert!(visual_request("Click the Notes tab", "click", "tab").is_err());
+    }
+
+    #[test]
+    fn conversational_directions_and_contradictions() {
+        for (expected, phrases) in [
+            (
+                "up",
+                &[
+                    "Could you scroll up?",
+                    "Scorri verso l’alto",
+                    "Scorri verso l'alto, per favore",
+                    "verso l'alto",
+                    "in alto",
+                    "vorriverso l'alto",
+                    "rri verso l’alto",
+                    "Per favore, scorri verso l'alto!",
+                    "scrolla su",
+                    "puoi scorrere in alto?",
+                    "sali",
+                    "scrollare sopra",
+                    "scrolla alto",
+                ][..],
+            ),
+            (
+                "down",
+                &[
+                    "Can you scroll down?",
+                    "Scorri verso il basso",
+                    "verso il basso",
+                    "in basso",
+                    "corri verso il basso",
+                    "scorri in basso",
+                    "dai, scendi",
+                    "scrolla giù",
+                    "scorri giu",
+                    "ok, scrolla sotto",
+                    "scorri basso",
+                ][..],
+            ),
+        ] {
+            for &phrase in phrases {
+                assert_eq!(scroll_context(phrase, expected).unwrap(), "", "{phrase}");
+                assert!(
+                    scroll_context(phrase, if expected == "up" { "down" } else { "up" }).is_err(),
+                    "{phrase}"
+                );
+            }
+        }
+        for bad in [
+            "Scroll",
+            "scrolla",
+            "scorri",
+            "please scroll up or down",
+            "scendi su",
+            "don't scroll up",
+            "non scorrere giù",
+            "guarda verso l'alto",
+            "in alto a destra",
+            "verso il basso e in alto",
+            "vai in basso",
+            "non verso l'alto",
+            "up",
+        ] {
+            for d in ["up", "down"] {
+                assert!(scroll_context(bad, d).is_err(), "{bad}");
+            }
+        }
+        assert_eq!(
+            scroll_context("Hey, could you scroll the browser on the right down?", "down").unwrap(),
+            "the browser on the right"
+        );
+        assert_eq!(
+            scroll_context("Potresti scorrere verso il basso nel browser?", "down").unwrap(),
+            "nel browser"
+        );
+    }
+
+    #[test]
+    fn semantic_shortcuts_accept_only_the_requested_chord() {
+        for (en, it, allowed) in [
+            ("open a new tab", "apri una nuova scheda", &["ctrl+t"][..]),
+            ("open new tab", "puoi aprire una nuova scheda", &["ctrl+t"]),
+            ("close the tab", "potresti chiudere la scheda", &["ctrl+w"]),
+            ("reopen closed tab", "puoi riaprire la scheda", &["ctrl+shift+t"]),
+            ("copy", "potresti copiare", &["ctrl+c"]),
+            ("paste", "puoi incollare", &["ctrl+v"]),
+            ("new tab", "nuova scheda", &["ctrl+t"]),
+            ("close this tab", "chiudi questa scheda", &["ctrl+w"]),
+            ("close tab", "chiudi la scheda", &["ctrl+w"]),
+            ("reopen tab", "riapri scheda", &["ctrl+shift+t"]),
+            ("refresh", "aggiorna", &["f5", "ctrl+r"]),
+            ("reload", "ricarica", &["ctrl+r", "f5"]),
+            ("go back", "torna indietro", &["alt+left"]),
+            ("back", "indietro", &["alt+left"]),
+            ("go forward", "avanti", &["alt+right"]),
+            ("focus address bar", "barra degli indirizzi", &["ctrl+l"]),
+            ("copy", "copia", &["ctrl+c"]),
+            ("paste", "incolla", &["ctrl+v"]),
+            ("cut", "taglia", &["ctrl+x"]),
+            ("undo", "annulla", &["ctrl+z"]),
+            ("redo", "ripeti", &["ctrl+shift+z", "ctrl+y"]),
+            ("select all", "seleziona tutto", &["ctrl+a"]),
+            ("find", "cerca", &["ctrl+f"]),
+            ("next tab", "scheda successiva", &["ctrl+tab"]),
+            ("previous tab", "scheda precedente", &["ctrl+shift+tab"]),
+            ("press enter", "premi invio", &["enter"]),
+            ("press space", "premi il tasto spazio", &["space"]),
+            ("press right arrow", "premi freccia destra", &["right"]),
+            ("press ctrl+shift+p", "premi ctrl+shift+p", &["shift+ctrl+p"]),
+        ] {
+            for text in [
+                format!("Hey, can you please {en}?"),
+                format!("Allora, per favore, {it}!"),
+            ] {
+                for &k in allowed {
+                    assert_eq!(key_context(&text, k).unwrap(), "", "{text} => {k}");
+                }
+                for k in [
+                    "ctrl",
+                    "alt+shift",
+                    "ctrl+q",
+                    "ctrl+v",
+                    "ctrl+w",
+                    "ctrl+t",
+                    "ctrl+shift+t",
+                    "left",
+                    "alt+right",
+                    "delete",
+                ] {
+                    if !allowed.contains(&k) {
+                        assert!(key_context(&text, k).is_err(), "{text} => {k}");
+                    }
+                }
+            }
+        }
+        for (request, k) in [
+            ("Do not paste", "ctrl+v"),
+            ("copy that and paste", "ctrl+c"),
+            ("chiudi la finestra", "ctrl+w"),
+            ("press ctrl", "ctrl"),
+            ("premi alt+shift", "alt+shift"),
+            ("what time is it?", "space"),
+            ("riapri scheda", "ctrl+t"),
+        ] {
+            assert!(key_context(request, k).is_err(), "{request}");
+        }
+    }
+
+    #[test]
+    fn polite_wrappers_preserve_action_scope_and_literal_contents() {
+        for (text, op, desc) in [
+            ("Would you please click Orchard?", "click", "Orchard tab"),
+            ("Mi apri Orchard?", "click", "Orchard bookmark"),
+            ("Puoi cliccare il segnalibro Orchard?", "click", "Orchard bookmark"),
+            ("Click the Contributing link", "click", "Contributing"),
+            ("Clicca il collegamento Contributing", "click", "Contributing"),
+            ("Click the Settings option", "click", "Settings"),
+            ("Hey, please double click Notes", "double_click", "Notes"),
+            ("Per favore, clic destro Notes", "right_click", "Notes"),
+            ("Could you move to Settings?", "move", "Settings button"),
+        ] {
+            assert!(visual_request(text, op, desc).is_ok(), "{text}");
+            assert!(visual_request(text, op, "unrelated").is_err());
+            assert!(visual_request(text, op, "pill").is_err());
+            assert!(visual_request(text, op, "center").is_err());
+        }
+        assert!(visual_request("Click the link", "click", "Contributing").is_err());
+        assert!(visual_request("Click the option", "click", "Settings").is_err());
+        for s in ["Please drag from A to B", "Per favore, trascina da A a B"] {
+            assert_eq!(drag_parts(s).unwrap(), ("A", "B"));
+        }
+        for s in ["Please move A to B", "non trascinare da A a B", "drag A"] {
+            assert!(drag_parts(s).is_err());
+        }
+        for s in ["Can you type “Please Stop!”?", "Puoi scrivere “Please Stop!”?"] {
+            assert_eq!(dictation(s, "please stop!").unwrap().1, "Please Stop!");
+            assert!(dictation(s, "Stop!").is_err());
+        }
+        for s in [
+            "Please open Freedom Dive",
+            "Potresti aprire Freedom Dive?",
+            "Mi avvia Freedom Dive!",
+        ] {
+            assert!(self_launch_request(s), "{s}");
+        }
+        for s in ["Please open Terminal", "scrivi Freedom Dive", "Mi apri il browser?"] {
+            assert!(!self_launch_request(s), "{s}");
         }
     }
 }

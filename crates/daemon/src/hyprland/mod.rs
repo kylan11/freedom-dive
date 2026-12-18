@@ -2,6 +2,7 @@ mod apps;
 mod input;
 mod keysyms;
 mod layout;
+pub use layout::protected_layers;
 pub mod plan;
 mod seat;
 mod video;
@@ -20,6 +21,7 @@ pub trait InputBackend {
     fn poll_user(&mut self, _busy: bool) -> Result<Decision, String> {
         Ok(Decision::Ignore)
     }
+    fn check_field_click(&self, text: &str) -> Result<(), String>;
     fn prepare_keyboard(&mut self, target: &KeyboardTarget) -> Result<(), String>;
     fn post(&mut self, events: &[PlannedEvent]) -> Result<&'static str, String>;
     fn open(&mut self, name: &str) -> Result<String, String>;
@@ -30,6 +32,9 @@ pub trait InputBackend {
 }
 
 pub trait DesktopBackend: Compositor + ScreenCapture {
+    fn requires_approval(&self) -> bool {
+        false
+    }
     fn input(&mut self) -> Option<&mut dyn InputBackend>;
 }
 
@@ -44,7 +49,7 @@ impl Hyprland {
     pub fn connect(drive: bool, interrupts: &Interrupts) -> Result<Self, String> {
         let ipc = layout::HyprIPC::connect()?;
         let layout = ipc.layout()?;
-        let capture = video::Capture::start(layout.clone(), &interrupts.stop)?;
+        let capture = video::Capture::start(ipc.clone(), layout.clone(), &interrupts.stop)?;
         let seat = if drive {
             Some(seat::Seat::new(
                 ipc.clone(),
@@ -80,6 +85,9 @@ impl ScreenCapture for Hyprland {
     }
 }
 impl DesktopBackend for Hyprland {
+    fn requires_approval(&self) -> bool {
+        std::env::var("FREEDOM_DIVE_CONFIRM_ALL").is_ok_and(|v| v == "1")
+    }
     fn input(&mut self) -> Option<&mut dyn InputBackend> {
         self.seat.as_mut().map(|s| s as &mut dyn InputBackend)
     }

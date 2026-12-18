@@ -10,6 +10,7 @@ pub struct FakeDesktop {
     pub displays: Vec<DisplayInfo>,
     pub frames: Vec<RawDisplayFrame>,
     pub fail_focus: bool,
+    pub require_approval: bool,
     pub events: Events,
 }
 impl FakeDesktop {
@@ -18,6 +19,7 @@ impl FakeDesktop {
             state: DesktopState::default(),
             frames: vec![],
             fail_focus: false,
+            require_approval: false,
             events,
             displays: vec![
                 DisplayInfo {
@@ -54,16 +56,23 @@ impl ScreenCapture for FakeDesktop {
     }
 }
 impl DesktopBackend for FakeDesktop {
+    fn requires_approval(&self) -> bool {
+        self.require_approval
+    }
     fn input(&mut self) -> Option<&mut dyn InputBackend> {
         Some(self)
     }
 }
 impl InputBackend for FakeDesktop {
-    fn prepare_keyboard(&mut self, target: &KeyboardTarget) -> Result<(), String> {
-        self.events.emit(json!({"event":"keyboard_target","target":target}));
+    fn check_field_click(&self, _: &str) -> Result<(), String> {
         if self.fail_focus {
             return Err("keyboard focus changed".into());
         }
+        Ok(())
+    }
+    fn prepare_keyboard(&mut self, target: &KeyboardTarget) -> Result<(), String> {
+        self.events.emit(json!({"event":"keyboard_target","target":target}));
+        self.check_field_click("")?;
         let visible = &mut self.state.visible_windows;
         if !visible
             .iter()
@@ -109,6 +118,21 @@ impl InputBackend for FakeDesktop {
         Ok("fake")
     }
     fn open(&mut self, name: &str) -> Result<String, String> {
+        let known = if let Some(handle) = name.strip_prefix("window ") {
+            self.state.visible_windows.iter().any(|w| w.handle == handle)
+                || self
+                    .state
+                    .workspaces
+                    .iter()
+                    .any(|s| s.windows.iter().any(|(_, h)| h == handle))
+        } else if let Some(space) = name.strip_prefix("workspace ") {
+            self.state.workspaces.iter().any(|s| s.name == space)
+        } else {
+            self.state.applications.iter().any(|a| a.id == name)
+        };
+        if !known {
+            return Err("select an installed desktop application".into());
+        }
         self.events.emit(json!({"event":"drive","op":"open","target":name}));
         if let Some(handle) = name.strip_prefix("window ") {
             for w in &mut self.state.visible_windows {

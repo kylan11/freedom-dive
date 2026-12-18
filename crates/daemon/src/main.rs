@@ -19,12 +19,13 @@ Usage: freedom-dive [--panel | --cli] [--json] [--drive] [--mic | --mic-source N
   --panel            Open the Quickshell controller
   --cli              Read requests from stdin, emit NDJSON
   --json             Include monotonic telemetry in CLI output
-  --drive            Allow desktop actions (default: preview)
+  --drive            Execute desktop actions directly (default: preview)
   --mic              Listen on the default PipeWire source
   --mic-source NODE  Listen on a named PipeWire source or serial
   --version          Print the version
   --help             Show this help
-Controls: /mic on, /mic off, /stop, /approve ID, /deny ID, /quit";
+Controls: /mic on, /mic off, /stop, /approve ID, /deny ID, /quit
+Set FREEDOM_DIVE_LOG=0 to disable local session logs.";
 
 fn launch() -> Result<(), String> {
     let parent = unsafe { libc::getppid() };
@@ -108,7 +109,7 @@ fn launch() -> Result<(), String> {
         desktop,
         options,
         Source::PipeWire(source),
-        Events::stdout(json && !worker, interrupts.stop.clone())?,
+        Events::stdout(json && !worker, interrupts.stop.clone())?.live()?,
         interrupts.clone(),
         |s| Ok(Input::Command(s.to_owned())),
         |_, _| Err("unexpected replay record".into()),

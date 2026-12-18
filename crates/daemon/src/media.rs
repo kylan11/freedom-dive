@@ -4,6 +4,39 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use turbojpeg::{Image, PixelFormat, Subsamp};
 
+pub fn mask(frame: &mut RawDisplayFrame, protected: &[Rect]) {
+    for &r in protected {
+        let Some(bounds) = intersection(frame.rect, r) else {
+            continue;
+        };
+        if frame.protected_rects.contains(&bounds) {
+            continue;
+        }
+        let [x, y, w, h] = buffer_crop(frame, bounds).map(|v| v as usize);
+        let rgb = std::sync::Arc::make_mut(&mut frame.rgb);
+        for row in y..y + h {
+            let at = 3 * (row * frame.width + x);
+            rgb[at..at + 3 * w].fill(0);
+        }
+        frame.protected_rects.push(bounds);
+    }
+}
+
+pub(crate) fn same_region(before: &RawDisplayFrame, after: &RawDisplayFrame, point: Point) -> bool {
+    if before.rect != after.rect || before.pixel_rect() != after.pixel_rect() || !contains(before.rect, point) {
+        return false;
+    }
+    if std::sync::Arc::ptr_eq(&before.rgb, &after.rgb) {
+        return true;
+    }
+    let area = [point[0].saturating_sub(12), point[1].saturating_sub(12), 25, 25];
+    let [x, y, w, h] = buffer_crop(before, intersection(area, before.rect).unwrap()).map(|v| v as usize);
+    (y..y + h).all(|row| {
+        let at = 3 * (row * before.width + x);
+        before.rgb[at..at + 3 * w] == after.rgb[at..at + 3 * w]
+    })
+}
+
 fn spans(src: usize, dst: usize) -> Vec<std::ops::Range<usize>> {
     let edge = |i: usize| (2 * i * src + dst) / (2 * dst);
     (0..dst)
@@ -113,7 +146,7 @@ fn encode(f: &RawDisplayFrame) -> Result<Value, String> {
     let ratio = (w / f.width as f64).min(h / f.height as f64).min(1.0);
     let [w, h] = [f.width, f.height].map(|n| ((n as f64 * ratio).round() as usize).max(1));
     let bytes = jpeg(f, f.pixel_rect(), w, h, 80)?;
-    Ok(json!({"op":"frame","display":f.slot(),"w":w,"h":h,"jpeg_b64":BASE64_STANDARD.encode(bytes)}))
+    Ok(json!({"op":"frame","seq":f.seq,"display":f.slot(),"w":w,"h":h,"jpeg_b64":BASE64_STANDARD.encode(bytes)}))
 }
 
 #[derive(Default)]
@@ -124,6 +157,8 @@ struct Pace {
 }
 
 pub struct Frames {
+    masks: Vec<Rect>,
+    retained: Vec<Rect>,
     gap_ms: f64,
     slots: BTreeMap<u32, Pace>,
     pub latest: BTreeMap<u32, (RawDisplayFrame, Vec<VisibleWindow>)>,
@@ -132,12 +167,42 @@ pub struct Frames {
 impl Frames {
     pub fn new(gap_s: f64) -> Self {
         Self {
+            masks: vec![],
+            retained: vec![],
             gap_ms: gap_s * 1000.,
             slots: BTreeMap::new(),
             latest: BTreeMap::new(),
         }
     }
-    pub fn observe(&mut self, frame: RawDisplayFrame, windows: &[VisibleWindow]) {
+    pub fn protect(&mut self, current: &[Rect]) -> Vec<Rect> {
+        if current != self.masks {
+            for &r in &self.masks {
+                if !self.retained.contains(&r) {
+                    self.retained.push(r)
+                }
+            }
+            let changed: Vec<_> = self
+                .masks
+                .iter()
+                .filter(|r| !current.contains(r))
+                .chain(current.iter().filter(|r| !self.masks.contains(r)))
+                .collect();
+            self.latest.retain(|id, (frame, _)| {
+                let affected = changed.iter().any(|&&r| intersection(frame.rect, r).is_some());
+                if affected {
+                    self.slots.remove(id);
+                }
+                !affected
+            });
+            self.masks = current.to_vec();
+        }
+        self.masks.iter().chain(&self.retained).copied().collect()
+    }
+
+    pub fn observe(&mut self, mut frame: RawDisplayFrame, windows: &[VisibleWindow]) {
+        mask(&mut frame, &self.masks);
+        mask(&mut frame, &self.retained);
+        self.retained.retain(|&r| intersection(frame.rect, r).is_none());
         let slot = self.slots.entry(frame.display_id).or_default();
         let sample = luma(&frame);
         slot.pending = changed(&slot.sent, &sample).then(|| (frame.clone(), sample));
@@ -170,6 +235,7 @@ mod tests {
     use super::*;
     fn frame(id: u32, color: u8) -> RawDisplayFrame {
         RawDisplayFrame {
+            protected_rects: vec![],
             display_id: id,
             name: format!("DP-{id}"),
             label: if id == 1 { "upper" } else { "lower" }.into(),
@@ -252,5 +318,60 @@ mod tests {
         let j = jpeg(&f, [100, 50, 60, 40], 60, 40, 92).unwrap();
         let h = turbojpeg::read_header(&j).unwrap();
         assert_eq!((h.width, h.height), (60, 40));
+    }
+
+    #[test]
+    fn fractional_mask_covers_partial_pixels_before_luma_and_encoding() {
+        let mut source = frame(1, 220);
+        source.rect = [30, 50, 128, 72];
+        mask(&mut source, &[[31, 51, 2, 2]]);
+        for row in 0..6 {
+            for col in 0..6 {
+                let i = 3 * (row * 160 + col);
+                let covered = (1..4).contains(&row) && (1..4).contains(&col);
+                assert_eq!(source.rgb[i..i + 3], [if covered { 0 } else { 220 }; 3]);
+            }
+        }
+        let mut frames = Frames::new(0.);
+        frames.protect(&[[0, 0, 160, 90]]);
+        frames.observe(frame(1, 220), &[]);
+        let masked = &frames.latest[&1].0;
+        assert!(luma(masked).iter().all(|&x| x == 0));
+        assert_eq!(
+            encode(masked).unwrap()["jpeg_b64"],
+            encode(&frame(1, 0)).unwrap()["jpeg_b64"]
+        );
+    }
+    #[test]
+    fn unrelated_output_keeps_its_clean_capture_and_pending_image() {
+        let mut frames = Frames::new(0.);
+        frames.observe(frame(1, 200), &[]);
+        let mut other = frame(2, 220);
+        other.rect[1] = 90;
+        frames.observe(other, &[]);
+        frames.protect(&[[20, 92, 40, 4]]);
+        assert!(frames.latest.contains_key(&1) && frames.slots[&1].pending.is_some());
+        assert!(!frames.latest.contains_key(&2) && !frames.slots.contains_key(&2));
+    }
+
+    #[test]
+    fn old_masks_survive_resize_and_disappearance_until_clean_capture() {
+        let mut frames = Frames::new(0.);
+        let first = [2, 2, 8, 8];
+        let second = [22, 2, 5, 5];
+        frames.protect(&[first]);
+        frames.observe(frame(1, 240), &[]);
+        assert_eq!(frames.protect(&[second]), [second, first]);
+        assert!(frames.latest.is_empty());
+        assert_eq!(frames.protect(&[]), [first, second]);
+        let mut other = frame(2, 240);
+        other.rect[1] = 100;
+        frames.observe(other, &[]);
+        assert_eq!(frames.protect(&[]), [first, second]);
+        frames.observe(frame(1, 240), &[]);
+        assert_eq!(frames.latest[&1].0.protected_rects, [first, second]);
+        assert!(frames.protect(&[]).is_empty());
+        frames.observe(frame(1, 240), &[]);
+        assert!(frames.latest[&1].0.rgb.iter().all(|&x| x == 240));
     }
 }

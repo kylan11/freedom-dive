@@ -30,15 +30,15 @@ impl Interrupts {
 use crate::{
     audio::Audio,
     events::{Events, ts_ms},
-    grounder::Grounder,
+    grounder::{Deadline, Grounder},
     hyprland::{
         DesktopBackend,
         plan::{self, Mapping},
     },
     media::Frames,
-    omni::{Engine, Request, Requests},
+    omni::{Engine, Request, Requests, Turn},
     safety::{self, Decision, PointerTarget},
-    targets::{Intent, Windows, is_handle, scroll_window_clause, self_launch_request, typing_context, window_clause},
+    targets::{self, Intent, Windows, is_handle, self_launch_request},
     types::*,
 };
 use freedom_dive_lines::commands::{Command, quote};
@@ -63,59 +63,37 @@ struct Action {
 }
 
 impl Action {
-    fn line(&self, windows: &Windows<'_>) -> String {
+    fn line(&self, args: &[&str]) -> String {
         let slot = self.display.as_deref();
         let reference = |s: &str| {
             let desc = slot.map_or_else(|| s.to_owned(), |d| format!("[{d}] {s}"));
             format!("@{}", quote(&desc))
         };
-        match (self.op.as_str(), self.args.as_slice()) {
+        match (self.op.as_str(), args) {
             (op @ ("click" | "move"), [desc]) => format!("{op} {}", reference(desc)),
             ("double_click", [desc]) => format!("double {}", reference(desc)),
             ("right_click", [desc]) => format!("click {} right", reference(desc)),
             ("drag", [from, to]) => format!("drag {} {}", reference(from), reference(to)),
-            ("scroll", [direction] | [_, direction]) => {
-                let mut desc = if self.args.len() == 1 {
-                    "center".to_owned()
-                } else {
-                    self.args[0].clone()
-                };
-                if self.args.len() == 2
-                    && let Ok(w) = windows.visible_target(&desc, slot)
-                    && w.bounds[2] > 0
-                    && w.bounds[3] > 0
-                {
-                    desc = format!("window {}", w.handle);
-                }
-                format!(
-                    "scroll {} 0 {}",
-                    reference(&desc),
-                    if direction == "down" { 5 } else { -5 }
-                )
-            }
-            ("type" | "write", [desc, text]) => format!("click {}; type {}", reference(desc), quote(text)),
-            ("type" | "write", [text]) => format!("type {}", quote(text)),
             ("press" | "key" | "hotkey" | "keypress", [keys]) => format!("press {keys}"),
-            ("close", [target]) => windows
-                .visible_target(target, slot)
-                .map(|w| format!("close {}", quote(&format!("window {}", w.handle))))
-                .unwrap_or_else(|_| self.call.clone()),
-            ("focus", [target]) => windows
-                .focus(target)
-                .map(|name| format!("open {}", quote(&name)))
-                .unwrap_or_else(|_| self.call.clone()),
             _ => self.call.clone(),
         }
     }
 }
 
 struct Plan {
+    description: String,
+    frame: Option<RawDisplayFrame>,
+    submitted_frame: Option<RawDisplayFrame>,
+    focus: Option<String>,
+    close_tab: bool,
+    until: Instant,
     lines: Vec<Command>,
     keyboard: Option<KeyboardTarget>,
     pointers: Vec<PointerTarget>,
 }
 
 struct Snapshot {
+    deadline: Deadline,
     state: DesktopState,
     displays: Vec<DisplayInfo>,
     frame: Option<(RawDisplayFrame, Vec<VisibleWindow>)>,
@@ -128,14 +106,7 @@ impl Snapshot {
             displays: &self.displays,
         }
     }
-    fn locate(
-        &self,
-        slot: &str,
-        desc: &str,
-        scroll: bool,
-        intent: &Intent<'_>,
-        request: Option<&Request>,
-    ) -> Result<PointerTarget, String> {
+    fn locate(&self, slot: &str, desc: &str, request: &str, intent: &Intent<'_>) -> Result<PointerTarget, String> {
         let windows = self.windows();
         let display = self
             .displays
@@ -155,29 +126,12 @@ impl Snapshot {
         }
         let handle = desc.strip_prefix("window ").unwrap_or(desc);
         let explicit = is_handle(handle) || self.state.visible_windows.iter().any(|w| w.handle == handle);
-        let direct = if explicit || (scroll && window_clause(desc).is_some()) {
-            let resolved = match windows.visible_target(desc, Some(slot)) {
-                Ok(w) => Ok(w),
-                Err(_) if scroll => match scroll_window_clause(desc) {
-                    Some(clause) => windows.visible_target(clause, Some(slot)),
-                    None => windows.visible_target(desc, Some(slot)),
-                },
-                Err(e) => Err(e),
-            };
-            Some(resolved?)
-        } else if scroll {
-            match windows.visible_target(desc, Some(slot)) {
-                Ok(w) => Some(w),
-                Err(e) if request.is_some_and(|r| !r.text.to_lowercase().contains(&desc.to_lowercase())) => {
-                    return Err(e.into());
-                }
-                Err(_) => None,
-            }
-        } else {
-            None
-        };
-        if let Some(w) = direct {
+        if explicit {
+            let w = windows.visible_target(desc, Some(slot))?;
             intent.check(w)?;
+            if intent.window.is_none() && !request.split_whitespace().any(|token| token == handle) {
+                return Err("unrequested window center".into());
+            }
             return capture(center(w.bounds), Some(w));
         }
         let named = windows.target_window(desc, slot, true)?;
@@ -185,7 +139,14 @@ impl Snapshot {
             intent.check(w)?;
         }
         let named = named.or(intent.window);
-        let region = named.map(|w| w.bounds);
+        let focused = windows.monitor_window(slot).ok().filter(|w| w.focused);
+        let mut search_window = intent.window.or(focused).or(named);
+        if search_window.is_none()
+            && crate::grounder::browser_role(request).is_some()
+            && windows.candidates(Some(slot)).into_iter().any(targets::is_browser)
+        {
+            search_window = Some(windows.visible_target("browser", Some(slot))?);
+        }
         let (frame, captured) = self
             .frame
             .as_ref()
@@ -193,45 +154,106 @@ impl Snapshot {
             .ok_or("no current frame for display")?;
         let pt = self
             .grounder
-            .locate(frame, desc, region)?
-            .ok_or_else(|| format!("could not locate {desc:?}"))?;
+            .locate(frame, desc, request, search_window, &self.deadline)
+            .point(desc)?;
         let target = capture(pt, named)?;
-        target.recheck(captured)?;
+        target.recheck(captured, &frame.protected_rects)?;
+        if search_window.is_some_and(|w| target.handle() != Some(&w.handle)) {
+            return Err("point outside search window".into());
+        }
         Ok(target)
     }
 
-    fn resolve(&self, a: Action) -> Result<Plan, String> {
+    fn resolve(self, a: Action) -> Result<Plan, String> {
+        if Instant::now() >= self.deadline.until {
+            return Err("request expired".into());
+        }
         let slot = a.display.as_deref();
         if a.args.iter().any(String::is_empty) {
             return Err("invalid arguments".into());
         }
         let windows = self.windows();
         let mut keyboard = None;
+        let mut close_tab = false;
         let mut pointers = vec![];
         let mut lines = vec![];
-        let args = a.args.iter().map(String::as_str).collect::<Vec<_>>();
-        let request = a.request.as_ref();
-        if request.is_some_and(|r| self_launch_request(&r.text)) {
+        let r = a.request.as_ref().ok_or("missing original request")?;
+        if self_launch_request(&r.text) {
             return Err("refusing to launch Freedom Dive".into());
         }
-        let typing = matches!(a.op.as_str(), "type" | "write");
+        let mut args = a.args.iter().map(String::as_str).collect::<Vec<_>>();
+        let literal;
+        let field_context;
+        let mut visual = r.text.as_str();
         let mut destination = None;
-        let intent = if let Some(r) = request.filter(|_| a.op != "focus") {
-            if typing && let Some(text) = args.last() {
-                windows.intent(&typing_context(&r.text, text)?, slot)?
-            } else if a.op == "drag"
-                && let Some((from, to)) = r.text.split_once(" to ")
-            {
-                destination = Some(windows.intent(to, slot)?);
-                windows.intent(from, slot)?
-            } else {
+        let mut description = None;
+        let mut intent = match (a.op.as_str(), args.as_slice()) {
+            ("type" | "write", [.., text]) => {
+                let (context, original) = targets::dictation(&r.text, text)?;
+                literal = original;
+                *args.last_mut().unwrap() = &literal;
+                field_context = context;
+                visual = &field_context;
+                windows.intent(visual, slot)?
+            }
+            ("press" | "key" | "hotkey" | "keypress", [keys]) => {
+                let context = targets::key_context(&r.text, keys)?;
+                let intent = windows.intent(&context, slot)?;
+                if !context.is_empty() && !intent.targeted() {
+                    return Err("missing requested keyboard target".into());
+                }
+                intent
+            }
+            ("drag", [from, to]) => {
+                let (first, last) = targets::drag_parts(&r.text)?;
+                if *from == "center" || *to == "center" {
+                    return Err("drag requires two distinct controls".into());
+                }
+                visual = first;
+                destination = Some((last, windows.intent(last, slot)?));
+                windows.intent(first, slot)?
+            }
+            ("scroll", [.., direction]) => {
+                let context = targets::scroll_context(&r.text, direction)?;
+                let mut i = windows.intent(&context, slot)?;
+                if !matches!(context.as_str(), "" | "here" | "qui" | "the page" | "la pagina") {
+                    let mut name = context.as_str();
+                    for prefix in ["in ", "on ", "the ", "nel ", "nella "] {
+                        name = name.strip_prefix(prefix).unwrap_or(name);
+                    }
+                    let name = name.strip_suffix(" content").unwrap_or(name);
+                    if !targets::monitor_only(name) {
+                        let recipient = windows.visible_target(name, i.display)?;
+                        i.check(recipient)?;
+                        i.window = Some(recipient);
+                    }
+                }
+                i
+            }
+            ("focus", _) => Intent::default(),
+            ("close", [_]) => {
+                let object = targets::close_object(&r.text)?;
+                let wanted = object.as_str();
+                let mut i = windows.intent(wanted, slot)?;
+                let recipient = if matches!(wanted, "this window" | "the window" | "questa finestra") {
+                    windows.focused()?
+                } else {
+                    windows.visible_target(wanted, i.display)?
+                };
+                i.check(recipient)?;
+                i.window = Some(recipient);
+                i
+            }
+            (op @ ("click" | "double_click" | "right_click" | "move"), [desc]) => {
+                if let Some(arrow) = targets::visual_request(&r.text, op, desc)? {
+                    args[0] = arrow;
+                }
                 windows.intent(&r.text, slot)?
             }
-        } else {
-            Intent::default()
+            _ => return Err("invalid action".into()),
         };
-        let mut locate = |slot: &str, desc: &str, scroll, requested: &Intent<'_>| {
-            let target = self.locate(slot, desc, scroll, requested, request)?;
+        let mut locate = |slot: &str, desc: &str, request: &str, requested: &Intent<'_>| {
+            let target = self.locate(slot, desc, request, requested)?;
             let p = target.point;
             pointers.push(target);
             Ok::<_, String>(p)
@@ -240,11 +262,11 @@ impl Snapshot {
             handle: w.handle.clone(),
             activate,
         };
-        let bare = request.is_some() && !intent.targeted() && !intent.field;
+        let bare = !intent.targeted() && !intent.field;
         let raw = match (a.op.as_str(), slot, args.as_slice()) {
             ("type" | "write", None, [text]) | ("type" | "write", Some(_), [_, text]) if bare => {
                 let w = windows.focused().map_err(|_| "no focused window for bare typing")?;
-                if request.and_then(|r| r.focus.as_deref()) != Some(&w.handle) {
+                if r.focus.as_deref() != Some(&w.handle) {
                     return Err("keyboard focus changed".into());
                 }
                 keyboard = Some(key_target(w, false));
@@ -267,22 +289,32 @@ impl Snapshot {
                 if windows.candidates(Some(slot)).is_empty() {
                     return Err(format!("No visible window on {slot}"));
                 }
-                let p = locate(slot, desc, false, &intent)?;
+                if *desc == "center" || is_handle(desc.strip_prefix("window ").unwrap_or(desc)) {
+                    return Err("missing requested field".into());
+                }
+                if !intent.targeted()
+                    && r.focus.is_some()
+                    && windows.focused().ok().map(|w| w.handle.as_str()) != r.focus.as_deref()
+                {
+                    return Err("initial focus changed".into());
+                }
+                let p = locate(slot, desc, visual, &intent)?;
                 keyboard = Some(pointers[0].keyboard()?);
                 lines.push(plan::parse(&format!("click {} {}", p[0], p[1]))?);
                 format!("type {}", quote(text))
             }
-            ("press" | "key" | "hotkey" | "keypress", slot, [keys]) => {
+            ("press" | "key" | "hotkey" | "keypress", _, [keys]) => {
                 let w = if let Some(w) = intent.window {
                     w
-                } else if let Some(slot) = slot.or(intent.display) {
+                } else if let Some(slot) = intent.display {
                     windows.monitor_window(slot)?
                 } else {
                     windows.focused()?
                 };
-                if bare && w.focused && request.and_then(|r| r.focus.as_deref()) != Some(&w.handle) {
+                if bare && r.focus.as_deref() != Some(&w.handle) {
                     return Err("keyboard focus changed".into());
                 }
+                close_tab = bare && w.focused && targets::is_browser(w) && targets::closes_tab(&r.text);
                 keyboard = Some(key_target(w, !w.focused && intent.targeted()));
                 format!("press {keys}")
             }
@@ -292,41 +324,148 @@ impl Snapshot {
                 format!("close {}", quote(&format!("window {}", w.handle)))
             }
             ("focus", None, [target]) if !target.trim().is_empty() => {
-                let requested = request.map(|r| windows.intent(&r.text, None)).transpose()?;
-                let slot_hint = requested.as_ref().and_then(|i| i.display);
-                let name = windows.focus_on(target, slot_hint)?;
-                if let Some(r) = request {
-                    if let Some(req) = requested.as_ref().filter(|i| i.targeted()) {
-                        let handle = name.strip_prefix("window ").ok_or("missing requested window")?;
-                        req.check(windows.visible_target(handle, req.display)?)?;
-                    } else if let Some((verb, wanted)) = r.text.trim().split_once(char::is_whitespace)
-                        && matches!(verb.to_ascii_lowercase().as_str(), "focus" | "open" | "launch")
-                        && windows.focus_on(wanted, slot_hint)? != name
-                    {
+                let wanted = targets::focus_object(&r.text)?;
+                let q = target.to_lowercase();
+                if targets::self_app(&wanted) || targets::self_app(&q) {
+                    return Err("refusing to launch Freedom Dive".into());
+                }
+                let monitor = matches!(q.as_str(), "upper" | "lower" | "left" | "right" | "primary");
+                if monitor && wanted != q {
+                    return Err("monitor switch not requested".into());
+                }
+                let requested = windows.focus_on(&wanted, None);
+                let name = if monitor {
+                    format!("window {}", windows.monitor_window(&q)?.handle)
+                } else if wanted == q {
+                    windows.focus(target)?
+                } else {
+                    let req = windows.intent(&wanted, None)?;
+                    let name = windows.focus_on(target, req.display)?;
+                    if let Some(w) = req.window {
+                        if name.strip_prefix("window ") != Some(&w.handle) {
+                            return Err("wrong requested window".into());
+                        }
+                    } else if let Some(d) = req.display {
+                        if name.strip_prefix("window ") != Some(&windows.monitor_window(d)?.handle) {
+                            return Err("wrong monitor".into());
+                        }
+                    } else if requested? != name {
                         return Err("action does not match requested window".into());
                     }
+                    name
+                };
+                if !name.starts_with("window ")
+                    && !name.starts_with("workspace ")
+                    && !self.state.applications.iter().any(|app| app.id == name)
+                {
+                    if !targets::visual_fallback(&q) || !targets::visual_fallback(&wanted) || wanted != q {
+                        return Err("no matching window or installed app".into());
+                    }
+                    let w = windows.focused()?;
+                    if r.focus.as_deref() != Some(&w.handle) {
+                        return Err("focus changed".into());
+                    }
+                    let display = self
+                        .displays
+                        .iter()
+                        .find(|d| d.id == w.display)
+                        .ok_or("missing display")?;
+                    intent.window = Some(w);
+                    let [x, y] = locate(display.slot(&self.displays), target, visual, &intent)?;
+                    description = Some(format!(
+                        "click @{}",
+                        quote(&format!("[{}] {target}", display.slot(&self.displays)))
+                    ));
+                    format!("click {x} {y}")
+                } else {
+                    if let Some(space) = name.strip_prefix("workspace ")
+                        && !self.state.workspaces.iter().any(|w| w.name == space)
+                    {
+                        return Err("unknown workspace".into());
+                    }
+                    format!("open {}", quote(&name))
                 }
-                format!("open {}", quote(&name))
             }
             (op @ ("click" | "right_click" | "double_click" | "move"), Some(slot), [target]) => {
-                let [x, y] = locate(slot, target, false, &intent)?;
-                format!("{op} {x} {y}")
+                let [x, y] = locate(slot, target, visual, &intent)?;
+                match op {
+                    "right_click" => format!("click {x} {y} right"),
+                    "double_click" => format!("double {x} {y}"),
+                    _ => format!("{op} {x} {y}"),
+                }
             }
             ("drag", Some(slot), [from, to]) => {
-                let [x, y] = locate(slot, from, false, &intent)?;
-                let [u, v] = locate(slot, to, false, destination.as_ref().unwrap_or(&intent))?;
+                let [x, y] = locate(slot, from, visual, &intent)?;
+                let (last, end) = destination.as_ref().ok_or("missing drag destination")?;
+                let [u, v] = locate(slot, to, last, end)?;
+                plan::guard_path([x, y], [u, v], &self.state.protected_rects)?;
                 format!("drag {x} {y} {u} {v}")
             }
             ("scroll", Some(slot), [direction] | [_, direction]) if matches!(*direction, "up" | "down") => {
-                let target = if args.len() == 1 { "center" } else { args[0] };
-                let [x, y] = locate(slot, target, true, &intent)?;
+                let w = if let Some(w) = intent.window {
+                    w
+                } else if let Some(d) = intent.display {
+                    windows.monitor_window(d)?
+                } else if let Some(handle) = r.focus.as_deref() {
+                    let w = windows.focused()?;
+                    if w.handle != handle {
+                        return Err("scroll focus changed".into());
+                    }
+                    w
+                } else {
+                    let candidates = windows.candidates(Some(slot));
+                    if candidates.len() != 1 || self.state.visible_windows.iter().any(|w| w.focused) {
+                        return Err("no unique scroll recipient".into());
+                    }
+                    candidates[0]
+                };
+                let display = self
+                    .displays
+                    .iter()
+                    .find(|d| d.id == w.display)
+                    .ok_or("missing display")?;
+                let [left, top, width, height] =
+                    intersection(w.bounds, display.rect(&self.displays)).ok_or("invisible scroll recipient")?;
+                let [x, y] = [left + width / 2, top + height / 2];
+                pointers.push(PointerTarget::capture(&self.state, [x, y], w.display, Some(w))?);
                 let dy = if *direction == "down" { 5 } else { -5 };
+                description = Some(format!(
+                    "scroll @{} 0 {dy}",
+                    quote(&format!("[{}] window {}", display.slot(&self.displays), w.handle))
+                ));
                 format!("scroll {x} {y} 0 {dy}")
             }
             _ => return Err("invalid action".into()),
         };
+        let description = description.unwrap_or_else(|| match a.op.as_str() {
+            "type" | "write" if pointers.is_empty() => raw.clone(),
+            "type" | "write" => format!("click @{}; {raw}", quote(&format!("[{}] {}", slot.unwrap(), args[0]))),
+            "focus" | "close" => raw.clone(),
+            _ => a.line(&args),
+        });
+        let focus = if !intent.targeted() && (a.op == "scroll" || keyboard.is_some())
+            || (a.op == "focus" && !pointers.is_empty())
+        {
+            r.focus.clone()
+        } else {
+            None
+        };
+        let frame = if pointers.is_empty() || a.op == "scroll" {
+            None
+        } else {
+            self.frame.map(|(frame, _)| frame)
+        };
+        let submitted_frame = frame
+            .as_ref()
+            .and_then(|used| r.frames.iter().find(|f| f.display_id == used.display_id).cloned());
         lines.push(plan::parse(&raw)?);
         Ok(Plan {
+            description,
+            frame,
+            submitted_frame,
+            focus,
+            close_tab,
+            until: self.deadline.until,
             lines,
             keyboard,
             pointers,
@@ -334,15 +473,20 @@ impl Snapshot {
     }
 }
 
+struct Call {
+    name: String,
+    turn: Turn,
+    success: &'static str,
+}
 struct Pending {
     id: String,
-    call: String,
+    call: Call,
     stage: Stage,
 }
 enum Stage {
     Resolving(Receiver<Result<Plan, String>>),
     Confirm {
-        plan: Plan,
+        plan: Box<Plan>,
         until: Instant,
         summary: String,
     },
@@ -392,6 +536,8 @@ pub struct Coordinator<D: DesktopBackend> {
     queued: std::collections::VecDeque<(Action, Snapshot)>,
     requests: Requests,
     reasoning: bool,
+    editing: bool,
+    cancelled: Arc<AtomicBool>,
     seq: u64,
     barrier: f64,
 }
@@ -422,6 +568,8 @@ impl<D: DesktopBackend> Coordinator<D> {
             queued: Default::default(),
             requests: Requests::default(),
             reasoning: false,
+            editing: false,
+            cancelled: Arc::default(),
             seq: 0,
             barrier: 0.,
         }
@@ -435,13 +583,15 @@ impl<D: DesktopBackend> Coordinator<D> {
         self.reasoning || self.pending.is_some()
     }
     pub fn mic(&self) -> bool {
-        self.audio.active
+        self.audio.active && !self.editing && !self.waiting()
     }
     pub fn waiting(&self) -> bool {
         matches!(self.pending.as_ref().map(|p| &p.stage), Some(Stage::Confirm { .. }))
     }
     pub fn sync(&mut self) -> Result<(), String> {
+        let previous = std::mem::take(&mut self.state.visible_windows);
         self.state = self.desktop.state()?;
+        self.state.protected_rects = self.frames.protect(&self.state.protected_rects);
         if self
             .state
             .visible_windows
@@ -456,8 +606,9 @@ impl<D: DesktopBackend> Coordinator<D> {
             displays: &self.displays,
         }
         .summary();
-        if next != self.summary && !(self.summary.is_empty() && self.state.visible_windows.is_empty()) {
-            self.engine.send(json!({"op":"state","text":next}))?;
+        if next != self.summary && !self.state.visible_windows.is_empty() || previous != self.state.visible_windows {
+            self.engine
+                .send(json!({"op":"state","text":next,"windows":self.state.visible_windows}))?;
             self.summary = next;
         }
         Ok(())
@@ -471,13 +622,17 @@ impl<D: DesktopBackend> Coordinator<D> {
         .ok()
         .map(|w| w.handle.clone())
     }
+    fn current_frames(&self) -> Vec<RawDisplayFrame> {
+        self.frames.latest.values().map(|(f, _)| f.clone()).collect()
+    }
     pub fn pcm(&mut self, pcm: &[u8], rate: u32, captured: f64) -> Result<(), String> {
-        if self.interrupts.cancelled() || captured <= self.barrier || !self.audio.active {
+        if self.interrupts.cancelled() || captured <= self.barrier || !self.mic() {
             return Ok(());
         }
         self.events
             .telemetry(json!({"event":"audio","captured_ms":captured,"rate":rate,"samples":pcm.len()/2}));
-        self.audio.push(pcm, rate, &*self.engine)
+        let focus = self.focused_handle();
+        self.audio.push(pcm, rate, &*self.engine, &mut self.requests, focus)
     }
     fn activity(&mut self, active: bool, interrupted: bool) {
         self.reasoning = active;
@@ -492,25 +647,29 @@ impl<D: DesktopBackend> Coordinator<D> {
         }
         let busy = self.busy();
         self.barrier = ts_ms();
-        self.requests = Requests::default();
+        self.requests.reset();
+        self.cancelled.store(true, Ordering::Release);
+        self.cancelled = Arc::default();
         self.audio.reset(self.audio.active);
         if self.waiting() {
             self.clear_confirmation()
         }
         if let Some(p) = self.pending.take() {
             self.events
-                .emit(json!({"event":"omni_result","call":p.call,"ok":false,"cancelled":true}));
+                .emit(json!({"event":"omni_result","call":p.call.name,"turn_id":p.call.turn.turn_id,"epoch":p.call.turn.epoch,"ok":false,"cancelled":true}));
         }
         for (action, _) in self.queued.drain(..) {
+            let turn = action.request.as_ref().unwrap().turn;
             self.events
-                .emit(json!({"event":"omni_result","call":action.call,"ok":false,"cancelled":true}));
+                .emit(json!({"event":"omni_result","call":action.call,"turn_id":turn.turn_id,"epoch":turn.epoch,"ok":false,"cancelled":true}));
         }
         if self.drive
             && let Some(input) = self.desktop.input()
         {
             input.release_all()?
         }
-        self.engine.send(json!({"op":"cancel"}))?;
+        self.engine
+            .send(json!({"op":"cancel","epoch":self.requests.epoch,"turn_id":0,"source":"control"}))?;
         self.events.activity("user", false, false);
         if busy || source == CancelSource::User {
             self.activity(false, true)
@@ -521,6 +680,20 @@ impl<D: DesktopBackend> Coordinator<D> {
         let original = line;
         let line = line.trim();
         match line {
+            "/edit on" => {
+                if self.busy() {
+                    self.cancel(CancelSource::User)?
+                }
+                self.editing = true;
+                self.audio.reset(self.audio.active);
+                Ok(())
+            }
+            "/edit off" => {
+                self.sync()?;
+                self.barrier = ts_ms();
+                self.editing = false;
+                Ok(())
+            }
             "/stop" => self.cancel(CancelSource::User),
             "/quit" => {
                 self.interrupts.stop.store(true, Ordering::Release);
@@ -538,7 +711,7 @@ impl<D: DesktopBackend> Coordinator<D> {
                 let (op, id) = line.split_once(' ').unwrap();
                 self.answer(id.trim(), op == "/approve")
             }
-            _ if line.starts_with('/') => {
+            _ if line.starts_with('/') && !line.starts_with("/text ") => {
                 self.events.reject("unknown command");
                 Ok(())
             }
@@ -547,9 +720,27 @@ impl<D: DesktopBackend> Coordinator<D> {
                     return Ok(());
                 }
                 self.sync()?;
-                self.engine.send(json!({"op":"text","text":original}))?;
-                self.requests.submit(original, self.focused_handle());
-                self.events.emit(json!({"event":"user","text":original}));
+                let original = original.strip_prefix("/text ").unwrap_or(original);
+                if self.editing || self.queued.len() >= 8 {
+                    self.events.reject("input unavailable");
+                    return Ok(());
+                }
+                let turn = match self
+                    .requests
+                    .submit(Some(original), self.focused_handle(), self.current_frames())
+                {
+                    Ok(turn) => turn,
+                    Err(e) => {
+                        self.events.reject(&e);
+                        return Ok(());
+                    }
+                };
+                self.engine.send(
+                    json!({"op":"text","text":original,"turn_id":turn.turn_id,"epoch":turn.epoch,"source":"text"}),
+                )?;
+                self.events.emit(
+                    json!({"event":"user","text":original,"source":"text","turn_id":turn.turn_id,"epoch":turn.epoch}),
+                );
                 self.activity(true, false);
                 Ok(())
             }
@@ -561,52 +752,94 @@ impl<D: DesktopBackend> Coordinator<D> {
         match v["event"].as_str().unwrap_or("") {
             "error" => return Err(v["message"].as_str().unwrap_or("Omni error").into()),
             "media_in" | "ingest_done" | "first_token" => self.events.telemetry(v),
-            _ if v["ts_ms"].as_f64().is_some_and(|at| at <= self.barrier) => {}
-            "action" if v["op"] == "cancel" => self.cancel(CancelSource::Engine)?,
-            _ if self.interrupts.cancelled() => {}
-            "heard" if self.audio.active && !text.is_empty() => {
-                if v["final"] != false {
-                    self.requests.heard(text);
+            _ if self.requests.bind(&v).is_none() => {
+                if v["event"] == "action" && v["op"] != "idle" {
+                    self.events
+                        .telemetry(json!({"event":"unbound","turn_id":v["turn_id"],"epoch":v["epoch"]}));
+                }
+            }
+            "action" if v["op"] == "cancel" => {
+                if self.requests.take(&v).is_some() {
+                    self.cancel(CancelSource::Engine)?
+                }
+            }
+            _ if self.interrupts.cancelled() || self.editing => {}
+            "heard" if self.audio.active && v["source"] == "media" && !text.is_empty() => {
+                let frames = self.current_frames();
+                let r = self.requests.bind(&v).unwrap();
+                if r.frames.is_empty() {
+                    r.frames = frames;
+                }
+                if !r.text.is_empty() {
+                    return Ok(());
+                }
+                if v["final"] == true {
+                    r.text = text.into();
+                }
+                if !self.mic() {
+                    return Ok(());
                 }
                 self.events.telemetry(v.clone());
-                self.events.emit(json!({"event":"user","text":text,"final":v["final"]}));
+                self.events
+                    .emit(json!({"event":"user","text":text,"final":v["final"],"source":"media",
+                    "epoch":v["epoch"],"turn_id":v["turn_id"]}));
             }
-            "listening" => self
-                .events
-                .activity("user", self.audio.active && v["active"] == true, false),
+            "listening" => {
+                let active = self.mic() && v["active"] == true;
+                if active {
+                    let frames = self.current_frames();
+                    if let Some(r) = self.requests.bind(&v)
+                        && r.frames.is_empty()
+                    {
+                        r.frames = frames;
+                    }
+                }
+                self.events.activity("user", active, false);
+            }
             "reasoning" => self.activity(true, false),
             "partial" | "agent" => self.events.emit(v),
             "action" if v["op"] == "idle" => {
-                if self.requests.take(&v, None).is_some_and(|r| r.typed) {
-                    self.events.reject("No matching action for request");
+                if let Some(request) = self.requests.take(&v) {
+                    if request.turn.source == "text" {
+                        self.events.reject("No matching action for request");
+                    }
+                    self.events.telemetry(json!({"event":"idle","turn":request.turn}));
                 }
                 if self.reasoning && self.pending.is_none() {
                     self.activity(false, false)
                 }
             }
             "action" => {
-                self.sync()?;
-                let request = self.requests.take(&v, self.focused_handle());
-                if request.is_none() && !v["source"].is_null() && v["op"] != "say" {
-                    return self.failed("unbound action", "missing original request");
+                let Some(request) = self.requests.take(&v) else {
+                    return Ok(());
+                };
+                let invalid = Call {
+                    name: "invalid action".into(),
+                    turn: request.turn,
+                    success: "sent",
+                };
+                if self.queued.len() >= 8 {
+                    return self.failed(&invalid, "request queue full");
                 }
+                self.sync()?;
                 let mut a = match serde_json::from_value::<Action>(v) {
                     Ok(a) => a,
-                    Err(e) => return self.failed("invalid action", &e.to_string()),
+                    Err(e) => return self.failed(&invalid, &e.to_string()),
                 };
-                a.request = request;
+                a.request = Some(request);
                 a.op.make_ascii_lowercase();
                 if let Some(slot) = &a.display
                     && !self.displays.iter().any(|d| d.slot(&self.displays) == slot)
                 {
-                    return self.failed(&a.call, &format!("display {slot:?} is not in this session"));
+                    return self.failed(&invalid, &format!("display {slot:?} is not in this session"));
                 }
                 if a.op == "say" && a.args.len() == 1 {
+                    let turn = invalid.turn;
                     self.events
-                        .emit(json!({"event":"omni_action","call":"say","line":"say"}));
-                    self.events.emit(json!({"event":"agent","text":a.args[0]}));
-                    self.events
-                        .emit(json!({"event":"omni_result","call":"say","ok":true,"error":null}));
+                        .emit(json!({"event":"omni_action","call":"say","line":"say","turn_id":turn.turn_id,"epoch":turn.epoch,"source":turn.source}));
+                    self.events.emit(json!({"event":"agent","text":a.args[0],"turn_id":turn.turn_id,"epoch":turn.epoch,"source":turn.source}));
+                    self.events.emit(json!({"event":"omni_result","call":"say","ok":true,"status":"done","error":null,"turn_id":turn.turn_id,"epoch":turn.epoch,"source":turn.source}));
+                    self.engine.send(json!({"op":"note","text":"[done]","turn_id":turn.turn_id,"epoch":turn.epoch,"source":turn.source}))?;
                     if self.pending.is_none() {
                         self.activity(false, false)
                     }
@@ -619,13 +852,15 @@ impl<D: DesktopBackend> Coordinator<D> {
                         a.args.iter().map(|s| quote(s)).collect::<Vec<_>>().join(", ")
                     )
                 }
-                let line = a.line(&Windows {
-                    state: &self.state,
-                    displays: &self.displays,
-                });
                 self.events
-                    .emit(json!({"event":"omni_action","call":a.call,"line":line}));
+                    .telemetry(json!({"event":"proposal","turn":invalid.turn,"call":a.call}));
                 let snapshot = Snapshot {
+                    deadline: Deadline {
+                        turn_id: invalid.turn.turn_id,
+                        epoch: invalid.turn.epoch,
+                        until: Instant::now() + Duration::from_secs(15),
+                        cancelled: self.cancelled.clone(),
+                    },
                     state: self.state.clone(),
                     displays: self.displays.clone(),
                     grounder: self.grounder.clone(),
@@ -633,7 +868,15 @@ impl<D: DesktopBackend> Coordinator<D> {
                         .frames
                         .latest
                         .values()
-                        .find(|(f, _)| Some(f.slot()) == a.display.as_deref())
+                        .find(|(f, _)| {
+                            Some(f.slot()) == a.display.as_deref()
+                                || (a.op == "focus"
+                                    && self
+                                        .state
+                                        .visible_windows
+                                        .iter()
+                                        .any(|w| w.focused && w.display == f.display_id))
+                        })
                         .cloned(),
                 };
                 if self.pending.is_some() {
@@ -647,7 +890,11 @@ impl<D: DesktopBackend> Coordinator<D> {
         Ok(())
     }
     fn begin(&mut self, a: Action, snapshot: Snapshot) {
-        let call = a.call.clone();
+        let call = Call {
+            name: a.call.clone(),
+            turn: a.request.as_ref().unwrap().turn,
+            success: "sent",
+        };
         self.seq += 1;
         let (send, recv) = mpsc::channel();
         thread::spawn(move || {
@@ -660,19 +907,26 @@ impl<D: DesktopBackend> Coordinator<D> {
         });
         self.activity(true, false);
     }
-    fn finish(&mut self, call: &str, error: Option<&str>) -> Result<(), String> {
-        self.events
-            .emit(json!({"event":"omni_result","call":call,"ok":error.is_none(),"error":error}));
-        let status = if error.is_none() { "done" } else { "failed" };
-        let note = format!("[{status}] {call} {}", error.unwrap_or(""));
-        let note = note
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .chars()
-            .take(240)
-            .collect::<String>();
-        self.engine.send(json!({"op":"note","text":note}))?;
+    fn finish(&mut self, call: &Call, error: Option<&str>) -> Result<(), String> {
+        let turn = call.turn;
+        let status = if error.is_some() {
+            "blocked"
+        } else if !self.drive {
+            "preview"
+        } else {
+            call.success
+        };
+        self.events.emit(
+            json!({"event":"omni_result","call":call.name,"ok":error.is_none(),"error":error,"status":status,
+            "turn_id":turn.turn_id,"epoch":turn.epoch,"source":turn.source}),
+        );
+        let note = if matches!(status, "sent" | "done") {
+            "[done]"
+        } else {
+            "[failed]"
+        };
+        self.engine
+            .send(json!({"op":"note","text":note,"epoch":turn.epoch,"turn_id":turn.turn_id,"source":turn.source}))?;
         if self.pending.is_none() {
             if let Some((action, snapshot)) = self.queued.pop_front() {
                 self.begin(action, snapshot)
@@ -682,21 +936,76 @@ impl<D: DesktopBackend> Coordinator<D> {
         }
         Ok(())
     }
-    fn failed(&mut self, call: &str, error: &str) -> Result<(), String> {
+    fn failed(&mut self, call: &Call, error: &str) -> Result<(), String> {
         self.events.reject(error);
         self.finish(call, Some(error))
     }
     fn authorize(&self, plan: &Plan) -> Result<Option<String>, String> {
         let mut prompt = None;
+        let confirm_all = self.desktop.requires_approval();
         for c in &plan.lines {
             if let Some(summary) = safety::check(c, plan.keyboard.as_ref(), &self.state)? {
+                if self.drive
+                    && !confirm_all
+                    && plan.close_tab
+                    && c.verb == "press"
+                    && plan::keys(c)? == ["control", "w"]
+                    && self
+                        .state
+                        .visible_windows
+                        .iter()
+                        .any(|w| w.focused && plan.focus.as_ref() == Some(&w.handle) && targets::is_browser(w))
+                {
+                    continue;
+                }
                 prompt = Some(summary)
             }
         }
+        if confirm_all && prompt.is_none() {
+            let recipient = plan
+                .keyboard
+                .as_ref()
+                .map(|k| k.handle.as_str())
+                .or_else(|| plan.pointers.first()?.handle());
+            let suffix = recipient.map(|h| format!(" on {h}")).unwrap_or_default();
+            prompt = Some(format!("Allow {}{suffix}?", plan.description));
+        }
         Ok(prompt)
     }
-    fn ready(&mut self, id: String, call: String, plan: Plan) -> Result<(), String> {
+    fn ready(&mut self, id: String, mut call: Call, plan: Plan) -> Result<(), String> {
         self.sync()?;
+        if Instant::now() >= plan.until {
+            return self.failed(&call, "request expired");
+        }
+        call.name.clone_from(&plan.description);
+        let turn = call.turn;
+        self.events.emit(
+            json!({"event":"omni_action","call":call.name,"line":plan.description,"turn_id":turn.turn_id,
+            "epoch":turn.epoch,"source":turn.source}),
+        );
+        if self.drive
+            && plan.lines.iter().any(|cmd| {
+                cmd.verb == "open"
+                    && cmd.args["text"].as_str().is_some_and(|target| {
+                        self.state
+                            .visible_windows
+                            .iter()
+                            .any(|w| w.focused && target.strip_prefix("window ") == Some(&w.handle))
+                    })
+            })
+        {
+            call.success = "already_focused";
+            return self.finish(&call, None);
+        }
+        if plan.lines.last().is_some_and(|c| {
+            c.verb == "close"
+                || c.verb == "open"
+                    && c.args["text"]
+                        .as_str()
+                        .is_some_and(|t| t.starts_with("window ") || t.starts_with("workspace "))
+        }) {
+            call.success = "done";
+        }
         match self.authorize(&plan) {
             Err(e) => self.failed(&call, &e),
             Ok(Some(summary)) if self.drive => {
@@ -706,7 +1015,7 @@ impl<D: DesktopBackend> Coordinator<D> {
                     id,
                     call,
                     stage: Stage::Confirm {
-                        plan,
+                        plan: Box::new(plan),
                         until: Instant::now() + Duration::from_secs(60),
                         summary,
                     },
@@ -729,18 +1038,20 @@ impl<D: DesktopBackend> Coordinator<D> {
         else {
             unreachable!()
         };
+        let result = if Instant::now() >= until {
+            self.failed(&call, "confirmation expired")
+        } else if !allow {
+            self.failed(&call, "not confirmed")
+        } else {
+            self.sync()?;
+            if Instant::now() >= until || self.authorize(&plan) != Ok(Some(summary)) {
+                self.failed(&call, "confirmation target changed")
+            } else {
+                self.execute(id, call, *plan)
+            }
+        };
         self.clear_confirmation();
-        if Instant::now() >= until {
-            return self.failed(&call, "confirmation expired");
-        }
-        if !allow {
-            return self.failed(&call, "not confirmed");
-        }
-        self.sync()?;
-        if self.authorize(&plan) != Ok(Some(summary)) {
-            return self.failed(&call, "confirmation target changed");
-        }
-        self.execute(id, call, plan)
+        result
     }
     fn perform(&mut self, cmd: &Command, plan: &Plan) -> Result<Value, String> {
         let [ox, oy] = origin(&self.displays);
@@ -766,8 +1077,36 @@ impl<D: DesktopBackend> Coordinator<D> {
         };
         if matches!(verb, "click" | "double" | "move" | "drag" | "scroll") {
             let current = self.desktop.state()?;
+            if let Some(frame) = &plan.frame {
+                let latest = &self
+                    .frames
+                    .latest
+                    .get(&frame.display_id)
+                    .ok_or("waiting for a clean frame")?
+                    .0;
+                if let [a, b] = plan.pointers.as_slice() {
+                    plan::guard_path(a.point, b.point, &frame.protected_rects)?;
+                    plan::guard_path(a.point, b.point, &latest.protected_rects)?;
+                }
+                for pointer in &plan.pointers {
+                    pointer.recheck(&current.visible_windows, &latest.protected_rects)?;
+                    if !crate::media::same_region(frame, latest, pointer.point) {
+                        return Err("target changed during grounding".into());
+                    }
+                    if let Some(submitted) = &plan.submitted_frame
+                        && !crate::media::same_region(submitted, latest, pointer.point)
+                    {
+                        return Err("target changed since request".into());
+                    }
+                }
+            }
+            if let [a, b] = plan.pointers.as_slice() {
+                plan::guard_path(a.point, b.point, &current.protected_rects)?;
+                plan::guard_path(a.point, b.point, &self.state.protected_rects)?;
+            }
             for pointer in &plan.pointers {
-                pointer.recheck(&current.visible_windows)?;
+                pointer.recheck(&current.visible_windows, &current.protected_rects)?;
+                pointer.recheck(&current.visible_windows, &self.state.protected_rects)?;
             }
         }
         if !self.drive {
@@ -781,6 +1120,13 @@ impl<D: DesktopBackend> Coordinator<D> {
         let input = self.desktop.input().ok_or("no Drive seat")?;
         if self.interrupts.cancelled() {
             return Err("cancelled".into());
+        }
+        // Focus and editable-field checks still have to run again after the click.
+        if verb == "click"
+            && let [_, typing] = plan.lines.as_slice()
+            && typing.verb == "type"
+        {
+            input.check_field_click(typing.args["text"].as_str().ok_or("missing field text")?)?;
         }
         let via = match verb {
             "close" => {
@@ -808,10 +1154,15 @@ impl<D: DesktopBackend> Coordinator<D> {
         };
         Ok(json!({"via":via}))
     }
-    fn execute(&mut self, id: String, call: String, plan: Plan) -> Result<(), String> {
+    fn execute(&mut self, id: String, call: Call, plan: Plan) -> Result<(), String> {
+        if let Some(focus) = &plan.focus
+            && self.focused_handle().as_ref() != Some(focus)
+        {
+            return self.failed(&call, "initial focus changed");
+        }
         for cmd in &plan.lines {
             self.events
-                .telemetry(json!({"event":"action_dispatch","cmd_id":id,"verb":cmd.verb}));
+                .telemetry(json!({"event":"action_dispatch","cmd_id":id,"verb":cmd.verb,"turn_id":call.turn.turn_id,"epoch":call.turn.epoch}));
             let result = self.perform(cmd, &plan);
             if self.interrupts.cancelled() {
                 self.pending = Some(Pending {
@@ -822,7 +1173,7 @@ impl<D: DesktopBackend> Coordinator<D> {
                 return Ok(());
             }
             let err = result.as_ref().err().cloned();
-            self.events.emit(json!({"event":"action","result":{"cmd_id":id,"ok":result.is_ok(),"error":err,"observed":result.ok()},"completed_ms":ts_ms()}));
+            self.events.emit(json!({"event":"action","turn_id":call.turn.turn_id,"epoch":call.turn.epoch,"result":{"cmd_id":id,"ok":result.is_ok(),"error":err,"observed":result.ok()},"completed_ms":ts_ms()}));
             if let Some(e) = err {
                 return self.failed(&call, &e);
             }
@@ -842,10 +1193,7 @@ impl<D: DesktopBackend> Coordinator<D> {
         }
     }
     pub fn tick(&mut self) -> Result<(), String> {
-        let busy = self
-            .pending
-            .as_ref()
-            .is_some_and(|p| matches!(p.stage, Stage::Resolving(_)));
+        let busy = self.busy() && !self.waiting();
         if self.drive
             && let Some(input) = self.desktop.input()
         {

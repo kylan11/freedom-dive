@@ -33,7 +33,14 @@ target_link_libraries(freedom-dive-omni PRIVATE "${llama_common_path}")
 # ROCm backends are loaded at runtime and need the same search path for their dependencies.
 target_link_options(freedom-dive-omni PRIVATE -Wl,--disable-new-dtags)
 file(RELATIVE_PATH llama_relative "${CMAKE_INSTALL_PREFIX}/bin" "${LLAMA_BIN}")
+if(NOT CMAKE_RUNTIME_OUTPUT_DIRECTORY)
+    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+endif()
+file(RELATIVE_PATH build_relative "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}" "${LLAMA_BIN}")
+# Keep CMake from appending the absolute link directories after the relative path.
+list(APPEND CMAKE_PLATFORM_IMPLICIT_LINK_DIRECTORIES ${LLAMA_LIB_DIRS})
+target_compile_options(freedom-dive-omni PRIVATE "-ffile-prefix-map=$ENV{HOME}=/build")
 set_target_properties(freedom-dive-omni PROPERTIES
-    BUILD_RPATH "${LLAMA_BIN};/opt/rocm/lib"
+    BUILD_RPATH "$ORIGIN/${build_relative};/opt/rocm/lib"
     INSTALL_RPATH "$ORIGIN/../lib/freedom-dive;$ORIGIN/${llama_relative};/opt/rocm/lib")
 install(TARGETS freedom-dive-omni RUNTIME DESTINATION bin)

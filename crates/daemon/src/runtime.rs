@@ -39,7 +39,7 @@ pub fn signals() -> Result<Arc<Interrupts>, String> {
 }
 
 fn control(line: &str) -> bool {
-    matches!(line.trim(), "/stop" | "/mic on" | "/mic off")
+    matches!(line.trim(), "/stop" | "/edit on" | "/mic on" | "/mic off")
 }
 
 fn stdin_closed(panel: bool, reader: &Interrupts, send: &mpsc::Sender<Message>) {
@@ -88,15 +88,13 @@ pub fn run<D: DesktopBackend>(
         }
         stdin_closed(panel, &reader, &send);
     });
-    let (send, reader) = (tx.clone(), interrupts.clone());
+    let send = tx.clone();
     let engine = Arc::new(OmniEngine::start(
         &config,
         &desktop.displays(),
+        events.omni_log.clone(),
         interrupts.stop.clone(),
         move |v| {
-            if v["event"] == "action" && v["op"] == "cancel" {
-                reader.request()
-            }
             let _ = send.send(Message::Engine(v));
         },
     )?);
@@ -159,11 +157,7 @@ pub fn run<D: DesktopBackend>(
                 c.start()?;
             }
             Message::Engine(v) => {
-                let cancel = v["event"] == "action" && v["op"] == "cancel";
                 c.engine_event(v)?;
-                if cancel {
-                    interrupts.handled()
-                }
             }
             m if !live => early.push_back(m),
             Message::Line(Ok(Input::Command(line))) => {

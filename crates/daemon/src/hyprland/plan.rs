@@ -13,7 +13,14 @@ pub enum Button {
 
 pub fn parse(raw: &str) -> Result<Command, String> {
     match parse_line(raw, None, None, 0, None, false) {
-        Some(Parsed::Command(c)) => Ok(c),
+        Some(Parsed::Command(mut c)) => {
+            if c.verb == "press" {
+                let (_, combo) = raw.trim().split_once(char::is_whitespace).ok_or("missing keys")?;
+                let keys = freedom_dive_lines::keys::linux_combo(combo).ok_or("invalid keys")?;
+                c.args["keys"] = serde_json::json!(keys);
+            }
+            Ok(c)
+        }
         Some(Parsed::Rejected(r)) => Err(r.reason),
         None => Err("invalid command".into()),
     }
@@ -205,6 +212,31 @@ pub fn plan(c: &Command, map: &Mapping) -> Result<Vec<PlannedEvent>, String> {
     })
 }
 
+pub fn guard_path(from: [i32; 2], to: [i32; 2], protected: &[[i32; 4]]) -> Result<(), String> {
+    for r in protected {
+        let (mut enter, mut exit) = (0_f64, 1_f64);
+        for i in 0..2 {
+            let start = f64::from(from[i]) + 0.5;
+            let delta = f64::from(to[i]) - f64::from(from[i]);
+            let lo = f64::from(r[i]);
+            let hi = lo + f64::from(r[i + 2]);
+            if delta == 0. {
+                if start < lo || start >= hi {
+                    exit = -1.;
+                }
+            } else {
+                let (a, b) = ((lo - start) / delta, (hi - start) / delta);
+                enter = enter.max(a.min(b));
+                exit = exit.min(a.max(b));
+            }
+        }
+        if enter <= exit {
+            return Err("path intersects protected surface".into());
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,5 +333,21 @@ mod tests {
         assert_eq!(h.keys(), ["shift"]);
         h.clear();
         assert!(h.is_empty() && h.release_events().is_empty());
+    }
+
+    #[test]
+    fn protected_paths_include_diagonal_and_vertical_crossings() {
+        let mask = [[40, 30, 20, 20]];
+        for (start, end) in [
+            ([0, 5], [90, 75]),
+            ([43, 0], [43, 81]),
+            ([60, 49], [59, 49]),
+            ([50, 23], [50, 30]),
+        ] {
+            assert!(guard_path(start, end, &mask).is_err());
+            assert!(guard_path(end, start, &mask).is_err());
+        }
+        assert!(guard_path([60, 1], [60, 66], &mask).is_ok());
+        assert!(guard_path([2, 10], [98, 23], &mask).is_ok());
     }
 }

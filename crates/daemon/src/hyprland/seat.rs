@@ -181,7 +181,9 @@ fn key_slots(keys: impl IntoIterator<Item = u32>) -> Result<BTreeMap<u32, u32>, 
     let mut rest = Vec::new();
     for sym in keys {
         let keyboard = b"1234567890-=qwertyuiop[]asdfghjkl;'\x60\\zxcvbnm,./ ";
-        if let Some(i) = keyboard.iter().position(|&b| u32::from(b) == sym) {
+        if matches!(sym, 0xff08 | 0xffff) {
+            slots.insert(sym, if sym == 0xff08 { 14 } else { 111 });
+        } else if let Some(i) = keyboard.iter().position(|&b| u32::from(b) == sym) {
             slots.insert(sym, LETTER_KEYS[i]);
         } else {
             rest.push(sym);
@@ -264,6 +266,14 @@ impl Seat {
         Ok(())
     }
 
+    fn check_keyboard(&self) -> Result<(), String> {
+        check_command(&self.stop, &self.cancel_cmd)?;
+        if !self.held.is_empty() {
+            return Err("keyboard input interrupted".into());
+        }
+        self.cursor.check(self.compositor.cursor()?)
+    }
+
     fn insert(&mut self, text: &str, target: &KeyboardTarget) -> Result<bool, String> {
         let Some(manager) = &self.im else { return Ok(false) };
         if text.is_empty() || text.len() > 4000 || text.contains('\0') || !self.held.is_empty() {
@@ -302,18 +312,12 @@ impl Seat {
         result
     }
 
-    fn apply(&mut self, event: &PlannedEvent, releasing: bool, bound: Option<&KeyboardTarget>) -> Result<(), String> {
-        let ops = input::ops(std::slice::from_ref(event))?;
+    fn apply(&mut self, event: &PlannedEvent, releasing: bool) -> Result<(), String> {
         if matches!(event, PlannedEvent::Unicode { .. }) {
-            for part in ops.chunks(2 * LETTER_KEYS.len()) {
-                self.prepare_keys(part)?;
-                self.compositor
-                    .focus(&self.cursor, &self.layout, bound.ok_or("keyboard target unbound")?)?;
-                self.dispatch(part, releasing)?;
-            }
-        } else {
-            self.dispatch(&ops, releasing)?;
+            return Err("text requires a separate input method commit".into());
         }
+        let ops = input::ops(std::slice::from_ref(event))?;
+        self.dispatch(&ops, releasing)?;
         self.held.apply(event);
         self.cursor.dragging.set(self.held.button_held());
         Ok(())
@@ -339,6 +343,17 @@ impl Seat {
     fn dispatch(&mut self, ops: &[Op], releasing: bool) -> Result<(), String> {
         dispatch_ops(ops, &self.stop, &self.cancel_cmd, releasing, |op| {
             let t = self.start.elapsed().as_millis() as u32;
+            let (cx, cy) = self.cursor.last.get();
+            let start = [cx - self.layout.x, cy - self.layout.y];
+            let end = match op {
+                Op::Motion { x, y } => Some([x.floor() as i32 - self.layout.x, y.floor() as i32 - self.layout.y]),
+                Op::Button { press: true, .. } | Op::Scroll { .. } => Some(start),
+                _ => None,
+            };
+            if let Some(end) = end {
+                let from = if self.held.button_held() { start } else { end };
+                super::plan::guard_path(from, end, &self.compositor.layers(&self.layout)?)?;
+            }
             match op {
                 Op::Motion { x, y } => {
                     let [u, v, width, height] = input::motion_absolute(&self.layout, x, y)?;
@@ -417,7 +432,7 @@ impl Seat {
         };
         let mut failure = None;
         for event in &events {
-            if let Err(e) = self.apply(event, true, None) {
+            if let Err(e) = self.apply(event, true) {
                 failure = Some(e);
             }
         }
@@ -473,12 +488,20 @@ impl InputBackend for Seat {
         })
     }
 
-    fn prepare_keyboard(&mut self, target: &KeyboardTarget) -> Result<(), String> {
-        check_command(&self.stop, &self.cancel_cmd)?;
-        if !self.held.is_empty() {
-            return Err("keyboard input interrupted".into());
+    fn check_field_click(&self, text: &str) -> Result<(), String> {
+        self.check_keyboard()?;
+        if self.im.is_none()
+            || text.is_empty()
+            || text.len() > 4000
+            || text.chars().any(|c| keysyms::char_keysym(c).is_none())
+        {
+            return Err("cannot prepare text input".into());
         }
-        self.cursor.check(self.compositor.cursor()?)?;
+        Ok(())
+    }
+
+    fn prepare_keyboard(&mut self, target: &KeyboardTarget) -> Result<(), String> {
+        self.check_keyboard()?;
         self.compositor.focus(&self.cursor, &self.layout, target)?;
         self.bound = Some(KeyboardTarget {
             handle: target.handle.clone(),
@@ -506,9 +529,10 @@ impl InputBackend for Seat {
         }
         if let [PlannedEvent::Unicode { text }] = events {
             input::ops(events)?;
-            if self.insert(text, bound.as_ref().unwrap())? {
-                return Ok("wayland-input-method");
+            if !self.insert(text, bound.as_ref().unwrap())? {
+                return Err("cannot verify an editable field".into());
             }
+            return Ok("wayland-input-method");
         }
         let paced;
         let events = if events.iter().any(|e| {
@@ -539,7 +563,7 @@ impl InputBackend for Seat {
                 let _ = self.release(false);
                 return Err(e);
             }
-            if let Err(e) = self.apply(e, false, bound.as_ref()) {
+            if let Err(e) = self.apply(e, false) {
                 let _ = self.release(true);
                 let _ = self.queue.flush();
                 return Err(e);
@@ -647,5 +671,32 @@ mod tests {
         assert!(keys.values().all(|key| LETTER_KEYS.contains(key)));
         assert_eq!(key_slots(0x100..0x130).unwrap().len(), 48);
         assert!(key_slots(0x100..0x131).is_err());
+    }
+
+    #[test]
+    fn linux_delete_and_backspace_use_distinct_symbols_and_physical_keys() {
+        use super::super::plan::{Mapping, parse, plan};
+        let m = Mapping {
+            region: [0., 0., 1., 1.],
+            frame: [1, 1],
+        };
+        for (combo, sym, code) in [("Delete", 0xffff, 111), ("Backspace", 0xff08, 14)] {
+            let cmd = parse(&format!("press {combo}")).unwrap();
+            let ops = input::ops(&plan(&cmd, &m).unwrap()).unwrap();
+            assert_eq!(
+                ops,
+                [
+                    Op::Key {
+                        keysym: sym,
+                        press: true
+                    },
+                    Op::Key {
+                        keysym: sym,
+                        press: false
+                    }
+                ]
+            );
+            assert_eq!(key_slots([sym]).unwrap()[&sym], code);
+        }
     }
 }

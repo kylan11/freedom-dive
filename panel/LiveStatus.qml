@@ -11,6 +11,7 @@ QtObject {
     property string reply: ""
     property string rejection: ""
     property var confirmation: null
+    property bool answered: false
     property string lastRequest: ""
     property string lastAction: ""
     property bool heard: false
@@ -19,10 +20,16 @@ QtObject {
         : lastAction || (busy && lastRequest ? lastRequest
         : ready ? (drive ? "Drive" : "Preview") + "  ·  " + (microphone ? "Mic on" : "Click to type") : "Local Omni")
 
+    function beginTurn(): void {
+        lastAction = "";
+        rejection = "";
+        reply = "";
+    }
+
     function answer(approved: bool): string {
-        if (!confirmation) return "";
+        if (!confirmation || answered) return "";
         const id = confirmation.confirm_id;
-        confirmation = null;
+        answered = true;
         return (approved ? "/approve " : "/deny ") + id + "\n";
     }
 
@@ -41,11 +48,13 @@ QtObject {
             heard = false;
             break;
         case "confirmation":
+            answered = false;
             confirmation = data.request;
             break;
         case "activity":
             if (data.data.who === "agent") {
                 busy = data.data.active;
+                if (busy) beginTurn();
                 if (data.data.interrupted) {
                     rejection = "";
                     heard = false;
@@ -54,6 +63,7 @@ QtObject {
             } else if (data.data.who === "user") {
                 if (!listening || !data.data.active) heard = false;
                 listening = microphone && data.data.active;
+                if (listening) beginTurn();
             }
             break;
         case "omni_action":
@@ -69,22 +79,26 @@ QtObject {
                 lastAction = "Stopped";
             } else if (data.ok) {
                 rejection = "";
-                lastAction = (drive ? "Done · " : "Preview · ") + data.call;
+                if (data.status === "already_focused") lastAction = "Already focused";
+                else if (data.status === "preview" || !drive) lastAction = "Preview · " + data.call;
+                else if (data.status === "sent") lastAction = "Input sent · " + data.call;
+                else lastAction = "Done · " + data.call;
             } else {
-                lastAction = "Failed · " + data.call;
+                lastAction = "Blocked · " + data.call;
                 rejection = data.error || "Action failed";
             }
             break;
         case "rejected":
             heard = false;
             reply = "";
-            lastAction = "Rejected";
+            lastAction = "Blocked";
             rejection = data.error || "Action rejected";
             break;
         case "user":
-            if (microphone && data.text && data.text.trim()) {
+            if ((microphone || data.source === "text") && data.text && data.text.trim()) {
+                beginTurn();
                 lastRequest = data.text.trim();
-                heard = true;
+                heard = data.source !== "text";
             }
             break;
         case "partial":

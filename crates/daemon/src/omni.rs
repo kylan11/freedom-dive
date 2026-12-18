@@ -1,12 +1,12 @@
 use crate::{
     config::Config,
-    events::{ts_ms, write_line},
-    types::{DisplayInfo, display_slots},
+    events::{Log, ts_ms, write_line},
+    types::{DisplayInfo, RawDisplayFrame, display_slots},
 };
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
-    io::{self, BufRead, BufReader},
+    io::{self, BufRead, BufReader, Read},
     os::{fd::AsRawFd, unix::process::CommandExt},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
@@ -17,42 +17,97 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub(crate) struct Turn {
+    pub epoch: u64,
+    pub turn_id: u64,
+    pub source: &'static str,
+}
+
 pub(crate) struct Request {
+    pub turn: Turn,
     pub text: String,
-    pub typed: bool,
     pub focus: Option<String>,
+    pub frames: Vec<RawDisplayFrame>,
 }
 
 #[derive(Default)]
 pub(crate) struct Requests {
+    pub epoch: u64,
+    next: u64,
     typed: VecDeque<Request>,
-    heard: Option<String>,
+    audio: VecDeque<Request>,
+    speaking: Option<Request>,
 }
 
 impl Requests {
-    pub fn submit(&mut self, text: &str, focus: Option<String>) {
-        self.typed.push_back(Request {
-            text: text.into(),
-            typed: true,
+    pub fn reset(&mut self) {
+        self.epoch += 1;
+        self.typed.clear();
+        self.audio.clear();
+        self.speaking = None;
+    }
+
+    pub fn submit(
+        &mut self,
+        text: Option<&str>,
+        focus: Option<String>,
+        frames: Vec<RawDisplayFrame>,
+    ) -> Result<Turn, String> {
+        self.next += 1;
+        let turn = Turn {
+            epoch: self.epoch,
+            turn_id: self.next,
+            source: if text.is_some() { "text" } else { "media" },
+        };
+        let request = Request {
+            turn,
+            text: text.unwrap_or_default().into(),
             focus,
-        });
-    }
-
-    pub fn heard(&mut self, text: &str) {
-        self.heard = Some(text.into());
-    }
-
-    pub fn take(&mut self, action: &Value, focus: Option<String>) -> Option<Request> {
-        // Omni emits a transcript even for typed turns. Only audio may use that reconstruction.
-        let heard = self.heard.take();
-        if action["source"] == "text" || (action["source"].is_null() && !self.typed.is_empty()) {
-            return self.typed.pop_front();
+            frames,
+        };
+        if text.is_some() {
+            if self.typed.len() >= 16 {
+                return Err("request queue full".into());
+            }
+            self.typed.push_back(request);
+        } else {
+            if self.audio.len() >= 500 {
+                self.audio.pop_front();
+            }
+            self.audio.push_back(request);
         }
-        heard.map(|text| Request {
-            text,
-            typed: false,
-            focus,
-        })
+        Ok(turn)
+    }
+
+    pub fn bind(&mut self, v: &Value) -> Option<&mut Request> {
+        if v["epoch"].as_u64()? != self.epoch {
+            return None;
+        }
+        let id = v["turn_id"].as_u64()?;
+        match v["source"].as_str()? {
+            "text" => self.typed.front_mut().filter(|r| r.turn.turn_id == id),
+            "media" => {
+                if v["event"] == "listening" && v["active"] == true && self.speaking.is_none() {
+                    let i = self.audio.iter().position(|r| r.turn.turn_id == id)?;
+                    self.speaking = self.audio.drain(..=i).next_back();
+                }
+                self.speaking.as_mut().filter(|r| r.turn.turn_id == id)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn take(&mut self, v: &Value) -> Option<Request> {
+        let request = self.bind(v)?;
+        if request.text.is_empty() && v["op"] != "idle" {
+            return None;
+        }
+        if request.turn.source == "text" {
+            self.typed.pop_front()
+        } else {
+            self.speaking.take()
+        }
     }
 }
 
@@ -112,18 +167,23 @@ pub trait Engine: Send + Sync {
 pub struct OmniEngine {
     input: Mutex<ChildStdin>,
     child: Child,
+    stderr: Option<thread::JoinHandle<()>>,
     stop: Arc<AtomicBool>,
 }
 impl OmniEngine {
-    pub fn start(
+    pub(crate) fn start(
         config: &Config,
         displays: &[DisplayInfo],
+        log: Option<Arc<Mutex<Log>>>,
         stop: Arc<AtomicBool>,
         receive: impl Fn(Value) + Send + 'static,
     ) -> Result<Self, String> {
+        let mut cmd = Command::new(&config.omni_bin);
+        if log.is_some() {
+            cmd.env("FREEDOM_DIVE_OMNI_TRACE", "1").stderr(Stdio::piped());
+        }
         let mut child = spawn(
-            Command::new(&config.omni_bin)
-                .arg(format!("--displays={}", display_slots(displays)?))
+            cmd.arg(format!("--displays={}", display_slots(displays)?))
                 .env("FREEDOM_DIVE_OMNI_MODEL", &config.omni_model)
                 .env("FREEDOM_DIVE_OMNI_MMPROJ", &config.omni_mmproj)
                 .stdin(Stdio::piped())
@@ -136,6 +196,20 @@ impl OmniEngine {
             let _ = child.wait();
             return Err(reason.to_string());
         }
+        let stderr = log.map(|log| {
+            let mut stream = child.stderr.take().unwrap();
+            thread::spawn(move || {
+                let mut bytes = [0; 8192];
+                loop {
+                    match stream.read(&mut bytes) {
+                        Ok(0) => break,
+                        Ok(n) => log.lock().unwrap().append(&bytes[..n]),
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    }
+                }
+            })
+        });
         let output = child.stdout.take().unwrap();
         thread::spawn(move || {
             for line in BufReader::new(output).lines() {
@@ -154,6 +228,7 @@ impl OmniEngine {
         });
         Ok(Self {
             input: Mutex::new(input),
+            stderr,
             child,
             stop,
         })
@@ -170,9 +245,11 @@ impl Engine for OmniEngine {
 impl Drop for OmniEngine {
     fn drop(&mut self) {
         let _ = self.send(json!({"op":"close"}));
-        if wait_for(&mut self.child, Duration::from_secs(2), &self.stop) {
-            return;
+        if !wait_for(&mut self.child, Duration::from_secs(2), &self.stop) {
+            terminate(&mut self.child, Duration::from_secs(2), &self.stop)
         }
-        terminate(&mut self.child, Duration::from_secs(2), &self.stop)
+        if let Some(thread) = self.stderr.take() {
+            let _ = thread.join();
+        }
     }
 }

@@ -49,7 +49,7 @@ Read these up front so there are zero surprises:
 
 ### Option A — One-command installer
 
-Clone the repo and run the installer. It checks your GPU VRAM, Hyprland/PipeWire setup, and build dependencies, optionally clones and compiles vanilla `llama.cpp` for your GPU (ROCm/CUDA/Vulkan), downloads SHA-256-verified GGUF models, builds & installs binaries + desktop launcher + icons, and runs the CPU-only engine self-test:
+Clone the repository and run the preflight check. It checks GPU memory, desktop services and build dependencies. The installer can build vanilla `llama.cpp` for ROCm, CUDA or Vulkan. It verifies model downloads with SHA-256, installs the binaries and desktop launcher, then runs the CPU self-test.
 
 ```sh
 git clone https://github.com/kylan11/freedom-dive.git
@@ -105,6 +105,8 @@ Build artifacts stay in `~/.cache/freedom-dive/`. Installation uses `~/.local` b
 Expected model layout under `~/.local/share/freedom-dive/models/`:
 
 ```text
+vad/
+    ggml-silero-v5.1.2.bin
 qwen3-omni/
     Qwen3-Omni-30B-A3B-Instruct-IQ3_M.gguf   # or Q4_K_M.gguf on 32 GB+ GPUs
     mmproj-Qwen3-Omni-30B-A3B-Instruct-Q8_0.gguf
@@ -130,16 +132,21 @@ gui-owl-2b/
                      Hyprland + PipeWire
 ```
 
-- **Direct native multimodal perception:** `Qwen3-Omni` ingests raw PipeWire audio samples and change-filtered display JPEGs directly into one persistent bounded KV context with dual-sequence KV forking — no separate Whisper/STT stage, no OCR scraping, and no regex command router.
-- **Pixel-diff frame gating & live compositor state:** Rust captures Wayland frames via `wlr-screencopy`, diffs raw pixels in memory, and encodes a new JPEG only when a display actually changes. Hyprland window geometry and focus state update live whenever windows move or switch.
-- **Two-pass visual grounding:** Named window shortcuts go directly to the target window; arbitrary visual targets (small buttons, icons, sliders, canvas points) are grounded by `GUI-Owl 1.5 2B` over a private Unix socket, with automatic crop-zoom on wide views and fractional-scale coordinate conversion.
-- **Lean standalone footprint:** Ported selectively from the verified Linux/Hyprland core — zero Python runtime, zero Electron shell, zero WebSocket server, zero cloud keys, and zero listening TCP ports. Both inference processes run as direct children of the daemon with parent-death cleanup (`PR_SET_PDEATHSIG`). Replies appear silently on screen.
+Silero runs on the CPU and checks for speech every 32 ms. After four consecutive voiced frames, Omni gets the buffered audio, including the start of the utterance. Spoken desktop actions require matching proposals and a pause. For typed commands, the engine uses exactly what you entered as the transcript.
+
+Rust masks the panel before sharing a capture with either model. If you leave out the window name, Freedom Dive searches the focused window on the selected display when there is one. GUI-Owl locates the control and refines the point on wide screens. It then reads the text inside a magenta circle on a separate close-up, without seeing your request. If the label doesn't match, Freedom Dive masks that spot on a copy and tries once more. Scrolling goes directly to the center of the target window.
+
+If a tab and a bookmark have the same name, specify which one you want. Freedom Dive looks above the address bar for browser tabs and below it for bookmarks. If it can't locate the address bar reliably, it skips the click. Asking for a “tab” also lets it search the page below the bookmarks bar if the tab strip has no match. Say “browser tab” to skip that second search.
+
+The daemon starts both inference processes and stops them when it exits. They communicate locally without a listening TCP port. Replies appear silently on screen. No Python runtime, Electron, WebSocket server or cloud keys are required.
 
 ## Controls
 
 **The desktop launcher starts Drive with the mic on.** Right-click it for *Freedom Dive (Preview Only)*. Launching from a terminal defaults to Preview with the mic off.
 
-Click the pill to type, click the microphone button to mute/unmute, and click Stop to interrupt immediately. Close confirmations appear right inside the pill. The CLI accepts the exact same commands on stdin:
+Click the pill to type. This stops pending work and pauses the microphone until you submit, press Escape or leave the field. Use the microphone button to change the mic setting.
+
+Drive performs ordinary actions hands-free. If a supported browser has focus, “Close this tab” or “Chiudi questa scheda” sends Ctrl+W without a prompt. Asking for Ctrl+W directly, closing a window or quitting an app still requires approval. Set `FREEDOM_DIVE_CONFIRM_ALL=1` to review every desktop action. Prompts expire after 60 seconds. While the mic is paused, use **Stop** or `/stop` to cancel.
 
 ```sh
 freedom-dive --cli --json                # Preview with monotonic timing telemetry
@@ -156,16 +163,30 @@ freedom-dive --cli --mic-source "$NODE"  # Pin a specific PipeWire source node
 | `/approve ID`, `/deny ID` | Answer the active confirmation using its `confirm_id` |
 | `/quit` | Shut down cleanly and reap child processes |
 
-The CLI emits NDJSON. Add `--json` for monotonic timestamps across audio, screen frames, inference, grounding, and dispatch. Treat captured logs as private — they contain spoken transcripts, window titles, and typed text.
+The CLI emits NDJSON. Add `--json` to include monotonic timestamps and grounding diagnostics.
+
+### Local logs
+
+Panel and CLI sessions save events and model diagnostics by default. These can contain transcripts, typed text and labels read from the screen. Set `FREEDOM_DIVE_LOG=0` before launching to disable file logging.
+
+The files use mode `0600` under `${XDG_STATE_HOME:-$HOME/.local/state}/freedom-dive/`. Only your account can read them. Each file stops recording at 8 MiB.
+
+| Contents | Current session | Previous session |
+| --- | --- | --- |
+| Events and grounding results | `session.jsonl` | `session.prev.jsonl` |
+| Omni diagnostics | `omni.log` | `omni.prev.log` |
 
 ## Safety
 
-- **Strict focus & target guards:** Bare typing or hotkeys require a single visible, focused window. Cross-window focus only happens when you name an app, window, or display — `"type in the browser on the right"` refuses to type into a browser on the left, and a browser tab titled `"Terminal"` cannot impersonate Kitty.
-- **Pre-dispatch window revalidation:** Before clicking, dragging (both start and end points), scrolling, or typing, the daemon re-verifies the window handle and bounds under the target coordinate so a window swap during grounding aborts safely instead of clicking the wrong app.
-- **Input gate & mandatory close confirmation:** The text/hotkey gate blocks risky patterns and self-launching nested Drive sessions. Targeted window closes require explicit confirmation within 60 seconds and ask Hyprland to close gracefully (unsaved-changes dialogs are preserved).
-- **Physical takeover & corner kill-switch:** Moving your real mouse immediately takes over and releases any held drag. Moving the cursor to the upper-left corner of either display ends Drive immediately. **Use the Stop button or `/stop` whenever an interruption matters** — spoken `"stop"` can still be misheard in noisy rooms, and a visual click can miss an unlabeled field. Do not run Drive unattended around destructive or sensitive screens.
+Bare typing, shortcuts and scrolling use the window that had focus when the request began. To work in another window, name it explicitly. Drive blocks dangerous shell commands and attempts to launch another copy of itself. Window closes go through Hyprland so applications can still ask you to save changes.
 
-## Measured on a Radeon RX 7900 XTX
+Freedom Dive reserves a fixed 480 by 380 area in logical pixels at the bottom center of the panel display. Both models see that area blacked out even when the pill is small. You can still click through the transparent part yourself. It checks the recipient again before posting input and blocks drags that cross the panel. Text insertion requires an active, nonsensitive field reported through the Wayland input method. If you see "Input sent", check the result in the application before repeating the request.
+
+Move the pointer to the upper-left corner of either display to end Drive. Use **Stop** or `/stop` to interrupt a command. Speech can be misheard and a click can miss its target. Keep Drive attended and avoid sensitive screens.
+
+## Earlier GPU measurements
+
+The following runs predate Silero and the separate visual check. A later replay exposed wrong clicks on similarly placed controls and missed spoken commands. The updated behavior still needs GPU replay.
 
 Both models ran concurrently on a 24 GB RX 7900 XTX (`ROCm`, warm OS page cache, `Qwen3-Omni-30B-A3B-Instruct IQ3_M` + `GUI-Owl 1.5 2B Q4_K_M`) across independent adversarial Preview and replay audits (`1920×1080` stacked above `3440×1440`, plus single-monitor, side-by-side, and `1.5×` HiDPI replay layouts):
 
@@ -207,6 +228,8 @@ Wait for `live`, keep stdin open, and stream one JSON command per line (`windows
 {"op":"stop"}
 ```
 
+The engine self-test requires the Silero model and reads the Omni GGUF header. Run `scripts/install.sh` to provision the models. If you manage them yourself, the engine also looks for `ggml-silero-v5.1.2.bin` under `~/.cache/freedom-dive/models/vad/`.
+
 For fast CPU-only CI checks, `make test lint` runs the full Rust test suite (with simulated models), offscreen QML panel + vector icon checks, `freedom-dive-omni --self-test` across all three monitor layouts, `cargo fmt`, `clippy -D warnings`, and `qmllint`.
 
 <details>
@@ -214,15 +237,17 @@ For fast CPU-only CI checks, `make test lint` runs the full Rust test suite (wit
 
 | Environment variable | Override |
 | --- | --- |
+| `FREEDOM_DIVE_VAD_MODEL` | Override the path to the required Silero v5.1.2 model |
+| `FREEDOM_DIVE_CONFIRM_ALL` | Set to `1` for approval before every Drive action |
 | `FREEDOM_DIVE_OMNI_MODEL`, `FREEDOM_DIVE_OMNI_MMPROJ` | Omni model (`IQ3_M` or `Q4_K_M`) and multimodal projector |
 | `FREEDOM_DIVE_GROUNDER_MODEL`, `FREEDOM_DIVE_GROUNDER_MMPROJ` | GUI-Owl 1.5 2B model and multimodal projector |
 | `FREEDOM_DIVE_LLAMA_SERVER` | `llama-server` executable (otherwise `$LLAMA_ROOT/build/bin`, `PATH`, or legacy fallback) |
 | `FREEDOM_DIVE_OMNI_BIN` | `freedom-dive-omni` executable |
 | `FREEDOM_DIVE_PANEL_DIR` | Directory containing `shell.qml` |
 | `FREEDOM_DIVE_FRAME_GAP_S` | Minimum interval between ordinary display updates (default `0.35 s`) |
-| `FREEDOM_DIVE_OMNI_CHUNK_MS` | Audio chunk duration in milliseconds (default `350 ms`) |
+| `FREEDOM_DIVE_OMNI_CHUNK_MS` | Target interval between speech decoding attempts (default `350 ms`) |
 
-The daemon also honors equivalent `FREEFALL_` environment variables and checks `~/.cache/freefall-phase2-models/` as a fallback if models are not yet in `~/.local/share/freedom-dive/models/`.
+For Omni and GUI-Owl the daemon also honors equivalent `FREEFALL_` environment variables and checks `~/.cache/freefall-phase2-models/` as a fallback if models are not yet in `~/.local/share/freedom-dive/models/`.
 
 </details>
 

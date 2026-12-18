@@ -47,8 +47,11 @@ impl PointerTarget {
         display: u32,
         named: Option<&VisibleWindow>,
     ) -> Result<Self, String> {
+        if state.protected_rects.iter().any(|&r| contains(r, point)) {
+            return Err("protected surface".into());
+        }
         let hit = occupant(&state.visible_windows, point)?;
-        if hit.is_some_and(|w| w.display != display) || named.is_some_and(|w| Some(w) != hit) {
+        if hit.is_none_or(|w| w.display != display) || named.is_some_and(|w| Some(w) != hit) {
             return Err("point outside target window".into());
         }
         Ok(Self {
@@ -58,6 +61,9 @@ impl PointerTarget {
         })
     }
 
+    pub fn handle(&self) -> Option<&str> {
+        self.window.as_ref().map(|(h, _, _)| h.as_str())
+    }
     pub fn keyboard(&self) -> Result<KeyboardTarget, String> {
         let (handle, ..) = self
             .window
@@ -69,7 +75,10 @@ impl PointerTarget {
         })
     }
 
-    pub fn recheck(&self, windows: &[VisibleWindow]) -> Result<(), String> {
+    pub fn recheck(&self, windows: &[VisibleWindow], protected: &[Rect]) -> Result<(), String> {
+        if protected.iter().any(|&r| contains(r, self.point)) {
+            return Err("protected surface".into());
+        }
         let error = if self.named {
             "target window moved during grounding"
         } else {
@@ -105,7 +114,12 @@ pub fn check(cmd: &Line, keyboard: Option<&KeyboardTarget>, state: &DesktopState
                 return Err("target window is no longer unique and visible".into());
             }
             if cmd.verb == "press" {
-                gate.keys = Some(plan::keys(cmd)?)
+                gate.keys = Some(
+                    plan::keys(cmd)?
+                        .iter()
+                        .map(|k| freedom_dive_lines::keys::normalize_key(k, true).unwrap_or_else(|| k.clone()))
+                        .collect(),
+                )
             }
         }
         "click" | "double" | "move" | "scroll" | "drag" | "open" | "close" => {}

@@ -1,6 +1,6 @@
 use crate::{
     events::ts_ms,
-    omni::{Engine, spawn},
+    omni::{Engine, Requests, spawn},
 };
 use base64::{Engine as _, prelude::BASE64_STANDARD};
 use serde_json::json;
@@ -33,7 +33,7 @@ pub fn resample_pcm16(pcm: &[u8], rate: u32) -> Result<Vec<i16>, String> {
 
 pub struct Audio {
     pub active: bool,
-    chunk: usize,
+    chunk_ms: usize,
     samples: Vec<i16>,
 }
 impl Audio {
@@ -41,7 +41,7 @@ impl Audio {
         assert!(chunk_ms > 0);
         Self {
             active,
-            chunk: chunk_ms * 16,
+            chunk_ms,
             samples: vec![],
         }
     }
@@ -49,17 +49,28 @@ impl Audio {
         self.samples.clear();
         self.active = active;
     }
-    pub fn push(&mut self, pcm: &[u8], rate: u32, engine: &dyn Engine) -> Result<(), String> {
+    pub(crate) fn push(
+        &mut self,
+        pcm: &[u8],
+        rate: u32,
+        engine: &dyn Engine,
+        requests: &mut Requests,
+        focus: Option<String>,
+    ) -> Result<(), String> {
         if !self.active {
             return Ok(());
         }
         self.samples.extend(resample_pcm16(pcm, rate)?);
-        let mut blocks = self.samples.chunks_exact(self.chunk);
-        for block in blocks.by_ref() {
+        let (blocks, remainder) = self.samples.as_chunks::<320>();
+        for block in blocks {
             let bytes = block.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>();
-            engine.send(json!({"op":"audio","pcm_b64":BASE64_STANDARD.encode(bytes)}))?;
+            let turn = requests.submit(None, focus.clone(), vec![])?;
+            engine.send(
+                json!({"op":"audio","turn_id":turn.turn_id,"epoch":turn.epoch,"source":turn.source,
+                "chunk_ms":self.chunk_ms,"pcm_b64":BASE64_STANDARD.encode(bytes)}),
+            )?;
         }
-        let sent = self.samples.len() - blocks.remainder().len();
+        let sent = self.samples.len() - remainder.len();
         self.samples.drain(..sent);
         Ok(())
     }
@@ -131,19 +142,20 @@ mod tests {
             }
         }
         let sink = Sink(Default::default());
+        let mut requests = Requests::default();
         let mut a = Audio::new(350, true);
-        a.push(&[1; 960], 24000, &sink).unwrap();
+        a.push(&[1; 480], 24000, &sink, &mut requests, None).unwrap();
         a.reset(false);
-        a.push(&[2; 960], 24000, &sink).unwrap();
+        a.push(&[2; 960], 24000, &sink, &mut requests, None).unwrap();
         a.reset(true);
-        a.push(&[3; 960], 24000, &sink).unwrap();
+        a.push(&[3; 480], 24000, &sink, &mut requests, None).unwrap();
         a.reset(true);
-        for _ in 0..17 {
-            a.push(&[0; 960], 24000, &sink).unwrap()
+        for _ in 0..1 {
+            a.push(&[0; 480], 24000, &sink, &mut requests, None).unwrap()
         }
         assert!(sink.0.lock().unwrap().is_empty());
-        a.push(&[0; 960], 24000, &sink).unwrap();
-        assert_eq!(*sink.0.lock().unwrap(), [11200]);
-        assert_eq!(a.samples.len(), 160);
+        a.push(&[0; 480], 24000, &sink, &mut requests, None).unwrap();
+        assert_eq!(*sink.0.lock().unwrap(), [640]);
+        assert_eq!(a.samples.len(), 0);
     }
 }

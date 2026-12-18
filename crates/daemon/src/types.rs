@@ -48,6 +48,8 @@ pub struct WorkspaceInfo {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct DesktopState {
+    #[serde(default)]
+    pub protected_rects: Vec<Rect>,
     pub visible_windows: Vec<VisibleWindow>,
     pub workspaces: Vec<WorkspaceInfo>,
     pub applications: Vec<Application>,
@@ -148,6 +150,7 @@ pub fn origin(displays: &[DisplayInfo]) -> Point {
 
 #[derive(Clone, Debug)]
 pub struct RawDisplayFrame {
+    pub protected_rects: Vec<Rect>,
     pub display_id: u32,
     pub name: String,
     pub label: String,
@@ -182,6 +185,7 @@ impl RawDisplayFrame {
             return Err("invalid RGB dimensions".into());
         }
         Ok(Self {
+            protected_rects: vec![],
             display_id: display.id,
             name: display.name.clone(),
             label: display.label(displays).to_owned(),
@@ -200,6 +204,28 @@ impl RawDisplayFrame {
     pub fn pixel_rect(&self) -> Rect {
         [0, 0, self.width as i32, self.height as i32]
     }
+}
+
+pub fn intersection(a: Rect, b: Rect) -> Option<Rect> {
+    let x = a[0].max(b[0]);
+    let y = a[1].max(b[1]);
+    let right = a[0].saturating_add(a[2]).min(b[0].saturating_add(b[2]));
+    let bottom = a[1].saturating_add(a[3]).min(b[1].saturating_add(b[3]));
+    (right > x && bottom > y).then(|| [x, y, right - x, bottom - y])
+}
+pub fn buffer_crop(frame: &RawDisplayFrame, bounds: Rect) -> Rect {
+    let mut rect = [0; 4];
+    for (i, size) in [frame.width, frame.height].into_iter().enumerate() {
+        let extent = frame.rect[i + 2] as usize;
+        let start = (bounds[i] - frame.rect[i]) as usize;
+        let end = start + bounds[i + 2] as usize;
+        // Include partial edge pixels of the clipped logical window.
+        let lo = start * size / extent;
+        let hi = (end * size).div_ceil(extent);
+        rect[i] = lo as i32;
+        rect[i + 2] = (hi - lo) as i32;
+    }
+    rect
 }
 
 #[cfg(test)]

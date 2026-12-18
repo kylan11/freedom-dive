@@ -1,7 +1,7 @@
 use super::plan::Button;
 
 const NAMED: &[(&str, u32)] = &[
-    ("delete", 0xff08),
+    ("delete", 0xffff),
     ("backspace", 0xff08),
     ("tab", 0xff09),
     ("return", 0xff0d),
@@ -92,7 +92,8 @@ mod tests {
     #[test]
     fn names_chars_and_buttons() {
         assert_eq!(keysym("Return"), Ok(0xff0d));
-        assert_eq!(keysym("delete"), Ok(0xff08), "delete is backspace");
+        assert_eq!(keysym("delete"), Ok(0xffff));
+        assert_eq!(keysym("backspace"), Ok(0xff08));
         assert_eq!(keysym("forwarddelete"), Ok(0xffff));
         assert_eq!(keysym("cmd"), Ok(0xffeb));
         assert_eq!(keysym("f12"), Ok(0xffc9));

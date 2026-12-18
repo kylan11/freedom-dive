@@ -19,6 +19,10 @@ GPU_BACKEND=""
 LLAMA_ROOT="${LLAMA_ROOT:-}"
 
 # Pinned Hugging Face sources and SHA-256 digests.
+VAD_FILE="ggml-silero-v5.1.2.bin"
+VAD_URL="https://huggingface.co/ggml-org/whisper-vad/resolve/main/$VAD_FILE"
+VAD_SHA="29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf"
+
 OWL_MODEL_FILE="GUI-Owl-1.5-2B-Instruct.Q4_K_M.gguf"
 OWL_MODEL_URL="https://huggingface.co/mradermacher/GUI-Owl-1.5-2B-Instruct-GGUF/resolve/a0592aa615540e507a918bc6281fdbfc1b441361/GUI-Owl-1.5-2B-Instruct.Q4_K_M.gguf"
 OWL_MODEL_SHA="5fd2c77781a14a91128928b5bd313252aab076b44682396af4bb2c99667f5ef5"
@@ -50,7 +54,7 @@ usage() {
 Usage: ./scripts/install.sh [OPTIONS]
 
 Install Freedom Dive (Rust daemon, C++ libmtmd engine, Quickshell panel,
-desktop launcher + icons, and optionally vanilla llama.cpp + GGUF models).
+desktop launcher + icons, Silero VAD and optionally vanilla llama.cpp + GGUF models).
 
 Options:
   --check              Preflight check only (no downloads, builds, or writes)
@@ -421,6 +425,17 @@ else
 fi
 
 # Model status
+VAD_PATH="$MODELS_DIR/vad/$VAD_FILE"
+VAD_CACHE="$HOME/.cache/freedom-dive/models/vad/$VAD_FILE"
+VAD_READY=0
+if [[ -f "$VAD_PATH" ]] && echo "$VAD_SHA  $VAD_PATH" | sha256sum --check --status; then
+    VAD_READY=1
+    ok "Silero VAD verified: $VAD_PATH"
+elif [[ ! -e "$VAD_PATH" && -f "$VAD_CACHE" ]] && echo "$VAD_SHA  $VAD_CACHE" | sha256sum --check --status; then
+    ok "Silero VAD verified in the runtime cache: $VAD_CACHE"
+else
+    info "Silero VAD missing or invalid: $VAD_PATH"
+fi
 OMNI_TARGET_FILE="$OMNI_IQ3M_FILE"
 [[ "$USE_Q4" -eq 1 ]] && OMNI_TARGET_FILE="$OMNI_Q4_FILE"
 
@@ -474,6 +489,9 @@ fi
 
 # Provision models unless --skip-models
 if [[ "$SKIP_MODELS" -eq 0 ]]; then
+    if [[ "$VAD_READY" -eq 0 ]]; then
+        download_verified "$VAD_URL" "$VAD_PATH" "$VAD_SHA" "$VAD_FILE"
+    fi
     ensure_model_file gui-owl-2b "$OWL_MODEL_FILE" "$OWL_MODEL_URL" "$OWL_MODEL_SHA"
     ensure_model_file gui-owl-2b "$OWL_MMPROJ_FILE" "$OWL_MMPROJ_URL" "$OWL_MMPROJ_SHA"
     ensure_model_file qwen3-omni "$OMNI_MMPROJ_FILE" "$OMNI_MMPROJ_URL" "$OMNI_MMPROJ_SHA"

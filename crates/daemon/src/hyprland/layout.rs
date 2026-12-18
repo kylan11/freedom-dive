@@ -1,5 +1,6 @@
 use crate::types::{
-    DesktopState, DisplayInfo, KeyboardTarget, VisibleWindow, WorkspaceInfo, display_slots, valid_pixels,
+    DesktopState, DisplayInfo, KeyboardTarget, Rect, VisibleWindow, WorkspaceInfo, display_slots, intersection,
+    valid_pixels,
 };
 use serde::Deserialize;
 use std::cell::Cell;
@@ -69,6 +70,10 @@ impl HyprIPC {
         Ok((monitors, windows))
     }
 
+    pub fn layers(&self, layout: &Layout) -> Result<Vec<Rect>, String> {
+        protected_layers(&layout.displays(), &self.query(b"j/layers")?)
+    }
+
     pub fn desktop(&self, layout: &Layout) -> Result<DesktopState, String> {
         #[derive(Deserialize)]
         struct Space {
@@ -100,6 +105,7 @@ impl HyprIPC {
             })
             .collect();
         Ok(DesktopState {
+            protected_rects: self.layers(layout)?,
             applications: vec![],
             visible_windows,
             workspaces,
@@ -186,6 +192,11 @@ impl HyprIPC {
             return Ok(name.to_string());
         }
         if let Some(handle) = name.strip_prefix("window ") {
+            if let Some(active) = desktop.visible_windows.iter().find(|w| w.handle == handle && w.focused)
+                && self.active()? == self.visible_window(layout, handle)?.address
+            {
+                return Ok(active.class.clone());
+            }
             let wanted = desktop
                 .workspaces
                 .iter()
@@ -367,6 +378,35 @@ impl Window {
         (&self.address, self.pid, self.monitor, &self.workspace.name, &self.class).hash(&mut h);
         format!("{:016x}", h.finish())
     }
+}
+
+pub fn protected_layers(displays: &[DisplayInfo], value: &serde_json::Value) -> Result<Vec<Rect>, String> {
+    let [ox, oy] = crate::types::origin(displays);
+    let mut result = vec![];
+    for output in displays {
+        let levels = value[&output.name]["levels"]
+            .as_object()
+            .ok_or("missing output layers")?;
+        for entry in levels.values() {
+            for layer in entry.as_array().ok_or("invalid layer list")? {
+                let namespace = layer["namespace"].as_str().ok_or("missing layer namespace")?;
+                if namespace != "freedom-dive" {
+                    continue;
+                }
+                let [x, y, w, h]: Rect =
+                    serde_json::from_value(serde_json::json!([layer["x"], layer["y"], layer["w"], layer["h"]]))
+                        .map_err(err)?;
+                if w <= 0 || h <= 0 {
+                    return Err("unknown panel geometry".into());
+                }
+                let rect = [x.saturating_sub(ox), y.saturating_sub(oy), w, h];
+                result.extend(displays.iter().filter_map(|d| intersection(rect, d.rect(displays))));
+            }
+        }
+    }
+    result.sort_unstable();
+    result.dedup();
+    Ok(result)
 }
 
 fn visible(layout: &Layout, monitors: &[Monitor], windows: &[Window]) -> Vec<VisibleWindow> {
@@ -840,5 +880,52 @@ mod tests {
         let overlay = visible(&layout, &monitors, &windows);
         assert_eq!(overlay.len(), 1);
         assert_eq!(overlay[0].title, "Overlay");
+    }
+
+    #[test]
+    fn layers_share_signed_client_origin_and_clip_to_each_output() {
+        let mut monitors: Vec<Monitor> = serde_json::from_str(MONITORS).unwrap();
+        let mut top = serde_json::from_str::<Vec<Monitor>>(MONITORS).unwrap().remove(0);
+        top.output.name = "above".into();
+        top.output.y = -700;
+        top.output.x = -100;
+        top.id = 5;
+        monitors.push(top);
+        let layout = Layout::new(monitors.into_iter().map(|m| m.output).collect()).unwrap();
+        let mut layers = serde_json::json!({"above":{"levels":{"3":[
+            {"namespace":"freedom-dive","x":-20,"y":-10,"w":80,"h":30},
+            {"namespace":"wallpaper","x":0,"y":0,"w":100,"h":100}
+        ]}},"output":{"levels":{}}});
+        assert_eq!(
+            protected_layers(&layout.displays(), &layers).unwrap(),
+            [[80, 690, 80, 10], [100, 700, 60, 20]]
+        );
+        layers["above"]["levels"]["3"][0]["w"] = serde_json::Value::Null;
+        assert!(protected_layers(&layout.displays(), &layers).is_err());
+        assert!(protected_layers(&layout.displays(), &serde_json::json!({})).is_err());
+    }
+    #[test]
+    fn already_active_handle_issues_no_dispatch() {
+        let layout = Layout::new(serde_json::from_str(MONITORS).unwrap()).unwrap();
+        let clients = CLIENTS.replace("ID\":1", "ID\":0");
+        let target = serde_json::from_str::<Vec<Window>>(&clients).unwrap()[0].handle();
+        with_mock(
+            vec![
+                ("j/monitors", MONITORS),
+                ("j/clients", &clients),
+                ("j/workspaces", "[]"),
+                ("j/layers", r#"{"output":{"levels":{}}}"#),
+                ("j/activewindow", r#"{"address":"0xacd"}"#),
+                ("j/monitors", MONITORS),
+                ("j/clients", &clients),
+            ],
+            |c| {
+                assert_eq!(
+                    c.open(&Cursor::default(), &layout, &format!("window {target}"))
+                        .unwrap(),
+                    "kitty"
+                );
+            },
+        )
     }
 }

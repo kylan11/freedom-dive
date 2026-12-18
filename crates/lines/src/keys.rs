@@ -218,6 +218,19 @@ pub fn normalize_key(name: &str, windows_keys: bool) -> Option<String> {
     is_key(&k).then_some(k)
 }
 
+/// Linux has separate BackSpace and Delete keysyms. The compatibility tables use macOS names.
+pub fn linux_combo(combo: &str) -> Option<Vec<String>> {
+    let mut keys = parse_combo(combo, true)?;
+    for key in &mut keys {
+        match key.as_str() {
+            "delete" => *key = "backspace".into(),
+            "forwarddelete" => *key = "delete".into(),
+            _ => {}
+        }
+    }
+    Some(keys)
+}
+
 /// "cmd+shift+t" -> ["cmd", "shift", "t"]; None if any key is unknown.
 pub fn parse_combo(combo: &str, windows_keys: bool) -> Option<Vec<String>> {
     let text = strip(combo);
